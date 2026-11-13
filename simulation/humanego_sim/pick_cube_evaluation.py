@@ -1,4 +1,4 @@
-"""Frozen, resumable pick_cube scene × policy-noise evaluation."""
+"""Frozen, resumable single-arm scene × policy-noise evaluation."""
 from __future__ import annotations
 
 from collections import Counter
@@ -91,10 +91,14 @@ def checkpoint_identity(cfg: dict) -> dict:
 
 
 def prepare_study(root: Path, cfg: dict, sampling: dict, manifest: dict, device: str) -> dict:
-    if cfg.get("task") != "pick_cube" or cfg.get("mode") != "single" or cfg.get("scene_only"):
-        raise ValueError("pick_cube evaluation requires the single-arm policy task, not a scene preview")
-    validate_sampling(sampling)
-    validate_trials(manifest, cfg, sampling)
+    if cfg.get("task") not in ("pick_cube", "serve_bread") or cfg.get("mode") != "single" or cfg.get("scene_only"):
+        raise ValueError("evaluation requires a single-arm policy task, not a scene preview")
+    if cfg["task"] == "serve_bread":
+        from .serve_bread_evaluation import validate_inputs
+        validate_inputs(cfg, sampling, manifest)
+    else:
+        validate_sampling(sampling)
+        validate_trials(manifest, cfg, sampling)
     if float(cfg["control"]["max_episode_time"]) <= 0:
         raise ValueError("max_episode_time must be positive")
     if root.exists() and any(root.iterdir()):
@@ -102,7 +106,7 @@ def prepare_study(root: Path, cfg: dict, sampling: dict, manifest: dict, device:
     checkpoint = checkpoint_identity(cfg)
     cfg = {**cfg, "policy": {**cfg["policy"], "ckpt": checkpoint["path"]}}
     git = lambda *args: subprocess.check_output(["git", *args], cwd=REPO_ROOT, text=True)
-    protocol = {"schema_version": 1, "config_sha256": digest(cfg), "sampling_sha256": digest(sampling),
+    protocol = {"schema_version": 1, "task": cfg["task"], "config_sha256": digest(cfg), "sampling_sha256": digest(sampling),
                 "trials_sha256": digest(manifest), "checkpoint": checkpoint, "code_sha256": code_digest(),
                 "runtime": runtime_versions(), "device": device,
                 "evaluation": {"intro": False, "record_hz": 10, "lift_height": 0.025,
@@ -168,6 +172,8 @@ def failure_reason(row: dict) -> str:
         return "withdrawal_blocked"
     if not side["released"]:
         return "not_released" if row["holding_at_end"] else "dropped_in_transit"
+    if "on_plate" in side:
+        return "outside_plate" if not side["on_plate"] else "placement_failed"
     if not side["inside_container"]:
         return "outside_container"
     if not side["settled"]:
@@ -184,10 +190,9 @@ def _init_worker(root: str, device: str) -> None:
     STATE.clear()
     STATE.update(root=Path(root), device=device)
     try:
-        from .pick_cube_metrics import MeasuredSim
         from .runner import EpisodeRunner
         cfg, _, _, protocol = load_study(Path(root))
-        env = MeasuredSim(cfg)
+        env = _measured_env(cfg)
         STATE.update(cfg=cfg, protocol=protocol, env=env,
                      runner=EpisodeRunner(cfg, device=device, env=env))
         STATE["policy"] = STATE["runner"].policy
@@ -195,6 +200,14 @@ def _init_worker(root: str, device: str) -> None:
             raise ValueError("checkpoint changed while the worker was loading it")
     except Exception:
         STATE["init_error"] = traceback.format_exc()
+
+
+def _measured_env(cfg: dict):
+    if cfg["task"] == "serve_bread":
+        from .serve_bread_evaluation import MeasuredBreadSim
+        return MeasuredBreadSim(cfg)
+    from .pick_cube_metrics import MeasuredSim
+    return MeasuredSim(cfg)
 
 
 def _run_trial(trial: dict) -> dict:
@@ -207,9 +220,8 @@ def _run_trial(trial: dict) -> dict:
         if "init_error" in STATE:
             raise RuntimeError(STATE["init_error"])
         if STATE["runner"] is None:
-            from .pick_cube_metrics import MeasuredSim
             from .runner import EpisodeRunner
-            STATE["env"] = MeasuredSim(STATE["cfg"])
+            STATE["env"] = _measured_env(STATE["cfg"])
             STATE["runner"] = EpisodeRunner(STATE["cfg"], policy=STATE["policy"],
                                              device=STATE["device"], env=STATE["env"])
         env, runner = STATE["env"], STATE["runner"]
@@ -229,6 +241,8 @@ def _run_trial(trial: dict) -> dict:
                    duration=value.duration, wall=value.wall_time, metrics=value.metrics)
         row["per_side"]["right"]["released"] = bool(row["per_side"]["right"]["released"] and opening >= 0.9)
         row["failure_reason"] = failure_reason(row)
+        if protocol.get("task", "pick_cube") == "serve_bread":
+            write_json(output / "contacts.json", env.telemetry)
         # Keep replay metadata and the batch's stricter physical score consistent.
         path = output / "episode.json"
         episode = json.loads(path.read_text())
@@ -249,6 +263,7 @@ def _run_trial(trial: dict) -> dict:
 
 
 def summarize(root: Path, manifest: dict, protocol: dict) -> dict:
+    task = protocol.get("task", "pick_cube")
     results = read_results(root, manifest, protocol)
     rows = list(results.values())
     successes = sum(row["success"] for row in rows)
@@ -285,7 +300,8 @@ def summarize(root: Path, manifest: dict, protocol: dict) -> dict:
                "assists": protocol["assists"]}
     triggered = [r for r in valid if r["per_side"]["right"].get("release_assist", {}).get("triggered")]
     summary["release_assist_success_rate"] = sum(r["success"] for r in triggered) / len(triggered) if triggered else None
-    summary["inside_container_rate"] = sum(r["per_side"]["right"]["inside_container"] for r in valid) / len(rows) if rows else None
+    destination = "on_plate" if task == "serve_bread" else "inside_container"
+    summary[destination + "_rate"] = sum(r["per_side"]["right"][destination] for r in valid) / len(rows) if rows else None
     summary["ik_failures"] = sum(r["metrics"].get("ik_fail", 0) for r in valid)
     measured = [r for r in valid if "withdrawal_contact_steps" in r.get("measurements", {})]
     summary["withdrawal_metrics"] = {
@@ -299,14 +315,14 @@ def summarize(root: Path, manifest: dict, protocol: dict) -> dict:
     for trial in manifest["trials"]:
         row = results.get(trial["trial_id"], {})
         item = {k: trial[k] for k in ("trial_id", "scene_id", "env_seed", "policy_seed")}
-        for name in ("cube", "container"):
+        for name in (("bread_right", "plate") if task == "serve_bread" else ("cube", "container")):
             item.update({f"{name}_{axis}": value for axis, value in zip(("x", "y", "yaw_deg"), trial["scene"][name])})
         item.update(status=row.get("status", "pending"), success=row.get("success"),
                     duration=row.get("duration"), wall=row.get("wall"), error=row.get("error"),
                     failure_reason=row.get("failure_reason"))
         item.update({key: row.get("physical", {}).get(key) for key in ("both_pads", "lifted", "secure_grasp", "transported")})
         side = row.get("per_side", {}).get("right", {})
-        item.update({key: side.get(key) for key in ("inside_container", "released", "settled")})
+        item.update({key: side.get(key) for key in (destination, "released", "settled")})
         item["release_assist_triggered"] = side.get("release_assist", {}).get("triggered")
         item["ik_failures"] = row.get("metrics", {}).get("ik_fail")
         item["policy_inference_wall"] = row.get("metrics", {}).get("policy_inference_wall")
@@ -320,10 +336,13 @@ def summarize(root: Path, manifest: dict, protocol: dict) -> dict:
         writer.writeheader()
         writer.writerows(flat)
     rate = f"{100 * summary['success_rate']:.1f}%" if complete else "待全部轮次完成后统计"
-    lines = ["# pick_cube 多轮评测", "", f"计划 {planned} 轮；完成 {len(rows)}；异常 {counts['error']}；待运行 {planned-len(rows)}。",
+    criterion = ("真实抓取要求面包抬高超过 2.5 cm，双指各有 >0.1 N 接触，连续保持至少 0.1 s；最终还须释放、留在盘上且夹爪打开至少 90%。"
+                 if task == "serve_bread" else
+                 "真实抓取要求方块抬高超过 2.5 cm，双指各有 >0.1 N 接触，连续保持至少 0.1 s；最终还须释放、入盒、落稳。")
+    lines = [f"# {task} 多轮评测", "", f"计划 {planned} 轮；完成 {len(rows)}；异常 {counts['error']}；待运行 {planned-len(rows)}。",
              f"最终成功率：{rate}（异常计失败）。", f"按场景 bootstrap 的 95% 区间：{intervals}。", "",
              f"辅助设置：`{json.dumps(protocol['assists'], ensure_ascii=False)}`。",
-             "真实抓取要求方块抬高超过 2.5 cm，双指各有 >0.1 N 接触，连续保持至少 0.1 s；最终还须释放、入盒、落稳。",
+             criterion,
              "这里比较同一权重的推理噪声种子，不代表多个训练种子的模型。", "",
              "| 推理噪声种子 | 完成轮数 | 成功数 | 成功率 |", "|---|---:|---:|---:|"]
     for seed, values in per_noise.items():
@@ -369,7 +388,7 @@ def run_study(root: Path, workers: int, device: str, retry_errors: bool = False,
     if jobs:
         for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             os.environ[key] = "1"
-        print(f"[pick_cube eval] planned={len(manifest['trials'])} remaining={len(jobs)} workers={workers}", flush=True)
+        print(f"[{cfg['task']} eval] planned={len(manifest['trials'])} remaining={len(jobs)} workers={workers}", flush=True)
         started = time.time()
         try:
             if viewer:
@@ -377,13 +396,13 @@ def run_study(root: Path, workers: int, device: str, retry_errors: bool = False,
                 STATE["viewer"] = True
                 rows = map(_run_trial, jobs)
                 for row in rows:
-                    print(f"[pick_cube eval] {row['trial']['trial_id']} {row['status']} "
+                    print(f"[{cfg['task']} eval] {row['trial']['trial_id']} {row['status']} "
                           f"reason={row['failure_reason']} wall={time.time()-started:.1f}s", flush=True)
             else:
                 with mp.get_context("spawn").Pool(min(workers, len(jobs)), initializer=_init_worker,
                                                    initargs=(str(root), device)) as pool:
                     for row in pool.imap_unordered(_run_trial, jobs):
-                        print(f"[pick_cube eval] {row['trial']['trial_id']} {row['status']} "
+                        print(f"[{cfg['task']} eval] {row['trial']['trial_id']} {row['status']} "
                               f"reason={row['failure_reason']} wall={time.time()-started:.1f}s", flush=True)
         finally:
             if viewer and STATE.get("env") is not None and STATE["env"].renderer is not None:

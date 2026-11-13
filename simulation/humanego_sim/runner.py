@@ -944,6 +944,7 @@ class EpisodeRunner:
             on_plate = dxy < R_plate and low - surface_z > 0.003 and Tb[2, 3] - surface_z < 0.12
             released = not env.arms[s].gripper_cmd_closed()
             out[s] = {"success": bool(on_plate and released), "dist_to_plate_center": round(dxy, 4),
+                      "on_plate": bool(on_plate), "released": bool(released),
                       "lowest_z": round(low, 4),
                       "success_strict": bool(dxy < R_plate - 0.02 and 0.004 < Tb[2, 3] - surface_z < 0.12 and released),
                       "bread_z": round(float(Tb[2, 3]), 4), "grasped": bool(ctx.hand["has_ever_grasped"]),

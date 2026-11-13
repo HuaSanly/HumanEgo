@@ -1,0 +1,13 @@
+# Jitter both objects around the active task layout; screen full bounding boxes.
+bread_xy_jitter: [0.12, 0.20]
+plate_xy_jitter: [0.08, 0.08]
+bread_yaw_jitter_deg: 0.0
+plate_yaw_jitter_deg: 0.0
+table_margin: 0.01
+min_object_gap: 0.02
+camera_margin_px: 4
+# Geometric envelope only; does not select scenes by IK or policy outcome.
+workspace:
+  x: [0.29, 0.98]
+  y: [-0.74, 0.74]
+max_attempts_per_scene: 10000

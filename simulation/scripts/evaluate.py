@@ -36,7 +36,7 @@ def parse_sets(sets):
     return ov
 
 
-def evaluate_pick_cube(args, overrides):
+def evaluate_study(args, overrides):
     import yaml
     from humanego_sim.env import load_config
     from humanego_sim.pick_cube_evaluation import (
@@ -46,9 +46,9 @@ def evaluate_pick_cube(args, overrides):
     from humanego_sim.pick_cube_sampling import make_trials
 
     if not args.out or args.log:
-        raise ValueError("pick_cube evaluation requires --out NAME (or an absolute path); use --out instead of --log")
+        raise ValueError("frozen evaluation requires --out NAME (or an absolute path); use --out instead of --log")
     if args.variation:
-        raise ValueError("pick_cube uses --sampling, not serve_bread --variation")
+        raise ValueError("frozen evaluation uses --sampling, not --variation")
     if args.retry_errors and not args.resume:
         raise ValueError("--retry-errors requires --resume")
     root = Path(args.out).expanduser()
@@ -74,6 +74,9 @@ def evaluate_pick_cube(args, overrides):
             raise ValueError("--scene-seed differs from frozen trials")
     else:
         cfg = load_config(args.config, overrides)
+        if cfg["task"] == "serve_bread":
+            from humanego_sim.serve_bread_evaluation import make_trials
+            SAMPLING_CONFIG = Path(HERE).parent / "configs/eval_serve_bread_brx.yaml"
         configured_sampling = cfg.get("evaluation", {}).get("sampling")
         default_sampling = (Path(SAMPLING_CONFIG).parent / configured_sampling
                             if configured_sampling else Path(SAMPLING_CONFIG))
@@ -115,7 +118,7 @@ def evaluate_pick_cube(args, overrides):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=None, help="task YAML; omit for the legacy serve_bread evaluator")
-    ap.add_argument("--n", type=int, default=None, help="scene count; pick_cube trials = n × number of policy seeds")
+    ap.add_argument("--n", type=int, default=None, help="scene count; frozen trials = n × number of policy seeds")
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--viewer", action="store_true", help="show a native MuJoCo window (requires --workers 1)")
     ap.add_argument("--realtime", action="store_true", help="background policy inference; implies --viewer and --workers 1")
@@ -129,11 +132,11 @@ def main():
     ap.add_argument("--variation", default=None,
                     help="scene variation JSON (sampling.sample_scenes), e.g. '{\"light\": {\"intensity\": 0.35}}'")
     ap.add_argument("--final", action="store_true", help="allow the reserved seeds 9001-9099 (final reports only)")
-    ap.add_argument("--scene-seed", type=int, default=None, help="pick_cube layout seed; defaults to --seed")
+    ap.add_argument("--scene-seed", type=int, default=None, help="layout seed; defaults to --seed")
     ap.add_argument("--policy-seeds", type=int, nargs="+", default=None, help="explicit per-episode policy noise seeds")
-    ap.add_argument("--sampling", help="pick_cube evaluation sampling YAML")
+    ap.add_argument("--sampling", help="task evaluation sampling YAML")
     ap.add_argument("--trials", help="reuse an existing trials.json in a new evaluation")
-    ap.add_argument("--out", help="pick_cube evaluation name under simulation/runs, or an absolute directory")
+    ap.add_argument("--out", help="frozen evaluation name under simulation/runs, or an absolute directory")
     ap.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     ap.add_argument("--resume", action="store_true", help="continue the frozen study, skipping completed trials")
     ap.add_argument("--retry-errors", action="store_true", help="explicitly retry errored trials on resume")
@@ -161,9 +164,9 @@ def main():
         args.viewer = True
         if args.workers not in (None, 1):
             ap.error("real-time studies require --workers 1")
-    if args.resume or args.report_only or cfg.get("task") == "pick_cube":
+    if args.resume or args.report_only or cfg.get("task") == "pick_cube" or (args.config and cfg.get("task") == "serve_bread"):
         try:
-            return evaluate_pick_cube(args, ov)
+            return evaluate_study(args, ov)
         except (ValueError, FileNotFoundError) as error:
             ap.error(str(error))
     if (args.config or args.out or args.policy_seeds or args.scene_seed is not None or args.prepare_only

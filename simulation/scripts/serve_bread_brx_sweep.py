@@ -13,56 +13,9 @@ import torch
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from humanego_sim.env import SIM_ROOT, ServeBreadSim, load_config
+from humanego_sim.env import SIM_ROOT, load_config
+from humanego_sim.serve_bread_evaluation import MeasuredBreadSim
 from humanego_sim.runner import EpisodeRunner, load_policy
-
-
-class MeasuredBreadSim(ServeBreadSim):
-    """Contact telemetry observes physics without feeding the controller."""
-
-    def reset(self, *args, **kwargs):
-        self.measuring = False
-        super().reset(*args, **kwargs)
-        self.initial_bread = self.object_pos("bread_right").copy()
-        self.measurements = {"one_pad": False, "both_pads": False, "max_lift": 0.0,
-                             "max_lift_duration": 0.0, "max_secure_duration": 0.0,
-                             "min_pinch_distance": float("inf"), "first_close_distance": None,
-                             "first_close_delta": None}
-        self.lift_duration = self.secure_duration = 0.0
-        self.next_measure, self.last_measure = 0.0, 0.0
-        self.telemetry = []
-        self.measuring = True
-
-    def step(self, n=1):
-        for _ in range(n):
-            super().step()
-            if getattr(self, "measuring", False) and self.t >= self.next_measure:
-                self.measure()
-                self.next_measure = self.t + 0.01
-
-    def measure(self):
-        arm, metrics = self.arms["right"], self.measurements
-        bread = self.object_pos("bread_right")
-        pinch = self.d.site_xpos[arm.sid].copy()
-        forces = np.asarray(arm.pad_forces())
-        touching = forces > 0.1
-        lift = float(bread[2] - self.initial_bread[2])
-        dt = self.t - self.last_measure
-        self.last_measure = self.t
-        self.lift_duration = self.lift_duration + dt if lift > 0.025 else 0.0
-        self.secure_duration = self.secure_duration + dt if lift > 0.025 and touching.all() else 0.0
-        metrics["one_pad"] |= bool(touching.any())
-        metrics["both_pads"] |= bool(touching.all())
-        metrics["max_lift"] = max(metrics["max_lift"], lift)
-        metrics["max_lift_duration"] = max(metrics["max_lift_duration"], self.lift_duration)
-        metrics["max_secure_duration"] = max(metrics["max_secure_duration"], self.secure_duration)
-        distance = float(np.linalg.norm(pinch - bread))
-        metrics["min_pinch_distance"] = min(metrics["min_pinch_distance"], distance)
-        if arm.gripper_cmd_closed() and metrics["first_close_distance"] is None:
-            metrics["first_close_distance"] = distance
-            metrics["first_close_delta"] = (pinch - bread).tolist()
-        self.telemetry.append({"t": round(self.t, 4), "bread": bread.tolist(), "pinch": pinch.tolist(),
-                               "forces": forces.tolist(), "gripper": arm.get_gripper_q()})
 
 
 def main():

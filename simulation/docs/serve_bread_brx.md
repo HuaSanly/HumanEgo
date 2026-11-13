@@ -66,6 +66,21 @@ BRX 两组只改变场景初始关节角。因而即使模型和推理代码不�
 
 ## 运行与复查
 
+多轮测试使用现有冻结评测入口，默认 50 个布局 × 推理噪声种子 `[0, 1, 2]`：
+
+```bash
+python simulation/scripts/evaluate.py --config simulation/configs/serve_bread_brx.yaml \
+  --n 50 --scene-seed 7777 --policy-seeds 0 1 2 --workers 1 --out serve_bread_brx_eval_150
+python simulation/scripts/evaluate.py --out serve_bread_brx_eval_150 --resume --workers 1
+```
+
+面包、盘子分别围绕当前配置随机换位置，范围见 `eval_serve_bread_brx.yaml`。
+先检查完整包围盒在桌面和策略相机视野内且物体间距至少 2 cm，不按策略运行
+结果筛选布局。同一布局的三次运行固定环境种子，仅改变推理噪声。
+每轮采用当前配置时限，从静置物体开始，不播放开场掉落动画。
+报告保存物理夹起率和完整成功率；完整成功必须满足原放盘/释放判据、真实双指
+持稳夹起及末尾夹爪实际打开至少 90%。感知隐藏机器人属于本次仿真设置。
+
 从仓库根目录，在包含仿真依赖的环境中运行：
 
 ```bash

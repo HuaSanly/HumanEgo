@@ -278,6 +278,34 @@ paired ready-pose/Trossen controls, criteria and recordings.
 
 ## Results
 
+### Reproducible BRX serve_bread batch evaluation
+
+The same frozen, resumable evaluator also supports single-arm soft-bread tasks:
+
+```bash
+python simulation/scripts/evaluate.py --config simulation/configs/serve_bread_brx.yaml \
+  --n 50 --scene-seed 7777 --policy-seeds 0 1 2 --workers 1 --out serve_bread_brx_eval_150
+python simulation/scripts/evaluate.py --out serve_bread_brx_eval_150 --resume --workers 1
+python simulation/scripts/evaluate.py --out serve_bread_brx_eval_150 --report-only
+```
+
+`configs/eval_serve_bread_brx.yaml` independently jitters bread and plate positions
+around the active task configuration. Full bounding boxes must fit the table,
+workspace and policy camera with at least 2 cm between objects. This geometric
+screening precedes inference; failed policy outcomes never replace a scene.
+Each scene repeats with identical environment/depth noise and explicit policy
+noise seeds. Controller settings, including perception hiding and disabled assists,
+come from the frozen task config. Every trial runs up to its configured time limit
+from a settled state without the intro drop.
+
+The report separates actual secure grasps from complete placement. Complete
+success requires the original released-on-plate result, a measured secure grasp
+(both pad forces >0.1 N while lifted >2.5 cm continuously for at least 0.1 s),
+and a final measured gripper opening of at least 90%. Soft-bread contact telemetry
+is read-only and saved as `contacts.json` beside each episode. Outputs, resume
+checks, error denominators and scene-clustered intervals follow the frozen
+pick_cube protocol below. These are simulation results with robot-free perception.
+
 ### Reproducible pick_cube batch evaluation
 
 ```bash

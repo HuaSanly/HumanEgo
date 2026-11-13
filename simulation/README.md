@@ -228,7 +228,8 @@ web export and validation details.
 Trossen arms with one fixed BRX whole-body robot, operating its right arm.
 The task remains `serve_bread`; bread/plate sizes, soft-body physics, perception
 and the official checkpoint are inherited. Both props are in front of BRX:
-bread `[0.46, -0.17, 95]`, plate `[0.56, 0.10, 0]` (x/y metres, yaw degrees).
+bread `[0.46, -0.17, 95]`, plate `[0.65, -0.20, 0]` (x/y metres, yaw degrees).
+The plate is centred in front of the chest, with space ahead of the bread.
 The default production controller retains the existing grasp threshold, latch,
 automatic lift and idle-done behavior. The tuned grasp skill, our geometric
 release assistance and guarded withdrawal are disabled. Normal done handling

@@ -230,6 +230,9 @@ The task remains `serve_bread`; bread/plate sizes, soft-body physics, perception
 and the official checkpoint are inherited. Both props are in front of BRX:
 bread `[0.46, -0.17, 95]`, plate `[0.65, -0.20, 0]` (x/y metres, yaw degrees).
 The plate is centred in front of the chest, with space ahead of the bread.
+`perception.hide_robot: true` hides the robot in object segmentation and depth,
+matching the existing robot-free policy RGB image. This avoids BRX torso/arm
+occlusion during object initialization; physical contacts and preview views remain active.
 The default production controller retains the existing grasp threshold, latch,
 automatic lift and idle-done behavior. The tuned grasp skill, our geometric
 release assistance and guarded withdrawal are disabled. Normal done handling

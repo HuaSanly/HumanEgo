@@ -49,10 +49,10 @@ class FakeEnv:
         cv2.ellipse(m, c, ax, 0, 0, 360, 255, -1)
         return m
 
-    def render_segmentation(self):
+    def render_segmentation(self, hide_robot=False):
         return {k: v.copy() for k, v in self.masks.items()}
 
-    def render_depth(self, noise=True, artifacts=None):
+    def render_depth(self, noise=True, artifacts=None, hide_robot=False):
         return self.depth + (self.rng.normal(0, 4e-4, self.depth.shape).astype(np.float32) if noise else 0)
 
     def cam_point(self, uv, z):

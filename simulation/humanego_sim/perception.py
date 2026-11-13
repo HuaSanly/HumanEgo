@@ -155,6 +155,7 @@ class SimPerception:
         """Per-episode perturbations; each has its own random stream derived from the episode seed."""
         cfg = env.cfg
         pc = cfg.get("perception", {}) or {}
+        self.hide_robot = bool(pc.get("hide_robot", False))
         self.mask_frames = int(pc.get("mask_frames", 1))
         # "gt": rendered ground truth (+ mask_noise); "dinosam": the real DINO-SAM on the rendered RGB
         self.mask_source = str(pc.get("mask_source", "gt"))
@@ -197,7 +198,7 @@ class SimPerception:
     def object_masks(self, gt: Optional[Dict[str, np.ndarray]] = None) -> Dict[str, np.ndarray]:
         """One detector frame. obj1 = every bread on the table ("a piece of bread ."), obj2 = plate
         ("a plate ."). Ground truth, or with perception.mask_noise DINO-SAM-like errors on top of it."""
-        gt = self.env.render_segmentation() if gt is None else gt
+        gt = self.env.render_segmentation(hide_robot=self.hide_robot) if gt is None else gt
         mn = self.mask_noise
         if mn is not None:
             gt = {name: mn.instance(name, mk) for name, mk in gt.items()}
@@ -221,7 +222,7 @@ class SimPerception:
         of perception.mask_frames frames (mitigation: drop empty / off-size frames, pixel majority vote)."""
         if self.mask_source == "dinosam":
             return self._dinosam_masks()
-        gt = self.env.render_segmentation()
+        gt = self.env.render_segmentation(hide_robot=self.hide_robot)
         if any(self.distractor_bread) and not hasattr(self, "_distractor_masks"):
             self._distractor_masks = rb.distractor_masks(self.env, self.env.distractors)
         if self.mask_frames <= 1:
@@ -230,10 +231,10 @@ class SimPerception:
         return {k: fuse_masks([f[k] for f in frames]) for k in self.obj_keys}
 
     def _dinosam_masks(self) -> Dict[str, np.ndarray]:
-        """The released DINO-SAM (Grounding-DINO + SAM2) on the rendered camera frame, robot included,
-        as on the real rig. With mask_frames > 1 each frame gets fresh sensor noise (2 grey levels)."""
+        """The released DINO-SAM on the camera frame, respecting perception.hide_robot.
+        With mask_frames > 1 each frame gets fresh sensor noise (2 grey levels)."""
         from .dinosam_client import client
-        rgb = self.env.render_rgb()
+        rgb = self.env.render_rgb(hide_robot=self.hide_robot)
         frames = []
         for _ in range(max(1, self.mask_frames)):
             img = rgb
@@ -304,7 +305,8 @@ class SimPerception:
     def estimate_objects(self, sides: List[str], shared_context: bool = True) -> Dict[str, SideObjects]:
         """do_object_centric_bimanual (or the single-arm variant when sides == ['right'])."""
         masks_full = self.detect_masks()
-        depth_list = [self.env.render_depth(noise=self.depth_noise, artifacts=self.depth_artifacts)
+        depth_list = [self.env.render_depth(noise=self.depth_noise, artifacts=self.depth_artifacts,
+                                            hide_robot=self.hide_robot)
                       for _ in range(self.n_init_frames)]
         split_x = int(self.W * self.split_x_ratio)
         out = {}

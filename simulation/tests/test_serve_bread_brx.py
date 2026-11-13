@@ -21,8 +21,9 @@ def test_brx_preserves_the_production_task_and_camera_view():
     cfg = load_config(CONFIG)
     assert cfg["task"] == "serve_bread" and cfg["robot"] == "brx20260825"
     assert cfg["mode"] == "single" and cfg["profile"] == "production"
-    for key in ("physics", "perception", "policy", "camera"):
+    for key in ("physics", "policy", "camera"):
         assert cfg[key] == original[key]
+    assert cfg["perception"] == dict(original["perception"], hide_robot=True)
     for key in ("type", "scale"):
         assert cfg["scene"]["single"]["bread"][key] == original["scene"]["single"]["bread"][key]
     for key, value in original["control"].items():
@@ -95,6 +96,31 @@ def test_ready_hand_matches_the_original_policy_input(brx_env):
     actual = brx_env.arms["right"].get_T_ee_in_cam()
     np.testing.assert_allclose(actual[:3, 3], expected[:3, 3], atol=2e-4)
     assert Rotation.from_matrix(expected[:3, :3] @ actual[:3, :3].T).magnitude() < 0.002
+
+
+@pytest.mark.sim
+def test_perception_sees_bread_behind_the_brx_trunk(brx_env):
+    from humanego_sim.perception import SimPerception
+
+    cfg = load_config(CONFIG, {"scene": {"single": {"bread": {"pose": [0.50, -0.40, 95]}}}})
+    env = ServeBreadSim(cfg)
+    try:
+        env.reset()
+        state = [array.copy() for array in (env.d.qpos, env.d.qvel, env.d.ctrl)]
+        assert np.count_nonzero(env.render_segmentation()["bread_right"]) == 0
+        assert np.count_nonzero(env.render_segmentation(hide_robot=True)["bread_right"]) > 2000
+        perception = SimPerception(env)
+        objects = perception.estimate_objects(["right"])["right"]
+        points = np.asarray(objects.objs_meta["obj1"]["kpts_3d"])
+        assert len(points) >= 15
+        world = points @ env.T_cam_in_world[:3, :3].T + env.T_cam_in_world[:3, 3]
+        np.testing.assert_allclose(world.mean(0), env.object_pos("bread_right"), atol=0.04)
+        for before, after in zip(state, (env.d.qpos, env.d.qvel, env.d.ctrl)):
+            np.testing.assert_array_equal(before, after)
+        # Raw preview rendering still includes the robot after perception finishes.
+        assert np.count_nonzero(env.render_segmentation()["bread_right"]) == 0
+    finally:
+        env.renderer.close()
 
 
 def test_head_faces_forward_and_sees_the_front_layout(brx_env):

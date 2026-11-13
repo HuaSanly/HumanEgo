@@ -269,12 +269,12 @@ class ServeBreadSim:
         r = self._update_scene(camera, self._opt_clean if hide_robot else None, data)
         return np.ascontiguousarray(r.render()[:, :, ::-1])
 
-    def render_depth(self, noise: bool = True, artifacts=None) -> np.ndarray:
+    def render_depth(self, noise: bool = True, artifacts=None, hide_robot: bool = False) -> np.ndarray:
         """Metric depth [m], 0 = invalid. `artifacts(z_noisy, z_clean)`: optional sensor artefacts
         (robustness.DepthArtifacts) applied on top of the Gaussian noise."""
         r = self.renderer
         r.enable_depth_rendering()
-        self._update_scene("policy_cam")
+        self._update_scene("policy_cam", self._opt_clean if hide_robot else None)
         z = r.render().astype(np.float32)
         r.disable_depth_rendering()
         if noise:
@@ -286,11 +286,11 @@ class ServeBreadSim:
             z[(z < self.cam.depth_min) | (z > self.cam.depth_max)] = 0.0
         return z
 
-    def render_segmentation(self) -> Dict[str, np.ndarray]:
+    def render_segmentation(self, hide_robot: bool = False) -> Dict[str, np.ndarray]:
         """Ground-truth object masks (uint8 0/255) — stands in for DINO-SAM."""
         r = self.renderer
         r.enable_segmentation_rendering()
-        self._update_scene("policy_cam")
+        self._update_scene("policy_cam", self._opt_clean if hide_robot else None)
         seg = r.render()
         r.disable_segmentation_rendering()
         ids = seg[:, :, 0]

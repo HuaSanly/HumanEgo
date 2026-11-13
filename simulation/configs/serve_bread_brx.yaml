@@ -3,6 +3,9 @@ base_config: serve_bread.yaml
 robot: brx20260825
 mode: single
 profile: production
+perception:
+  # Match the robot-free policy image when estimating object masks and depth.
+  hide_robot: true
 rig:
   base_pose:
     right:

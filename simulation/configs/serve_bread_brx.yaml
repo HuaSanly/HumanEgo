@@ -9,21 +9,21 @@ perception:
 rig:
   base_pose:
     right:
-      # Centre the upright robot on the tabletop task, facing world +X.
-      position: [0.01361, -0.20, -0.32104]
+      # Keep the upright robot facing the table, with the plate near its midline.
+      position: [0.0, 0.0, -0.32104]
       rpy_deg: [0, 0, 0]
   head_pose:
     pan_deg: 0.0
     tilt_deg: 57.0
   initial_joints:
-    # Match the original Trossen starting EE pose in the policy camera frame.
-    right: [0.213166, -0.515777, -0.627511, 0.035342, -0.619906, -0.287492, -0.916412]
+    # Start nearer the bread while retaining the original policy EE orientation.
+    right: [0.15826254010772717, -0.770960550044712, -0.6048556496443589, -0.04045925823579858, -0.8175053480795553, -0.37682518346250604, -0.998145366855705]
   arm_mount: false
   # Raise the external policy camera together with the table to retain the
   # original serve_bread camera-to-table calibration.
-  cam_height: 0.566
+  cam_height: 0.616
   table:
-    height: 0.96
+    height: 1.01
     x_min: 0.29
   view_cameras:
     front_view:
@@ -32,12 +32,12 @@ rig:
       fovy: 48
 scene:
   single:
-    plate: [0.65, -0.20, 0.0]
+    plate: [0.44, 0.07, 0.0]
     bread:
-      pose: [0.46, -0.17, 95.0]
+      pose: [0.44, -0.17, 85.0]
 control:
   # Base-relative floor, about 21 mm below this tabletop.
-  safe_z_min: 0.50
+  safe_z_min: 0.55
   grasp_assist:
     enabled: false
   release_assist:

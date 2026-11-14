@@ -15,7 +15,7 @@ CONFIG = str(Path(SIM_ROOT) / "configs" / "serve_bread_brx.yaml")
 
 
 def test_brx_preserves_the_production_task_and_camera_view():
-    from humanego_sim.scene import rig_geometry
+    from humanego_sim.scene import rig_geometry, table_surface_z
 
     original = load_config(None, {"mode": "single"})
     cfg = load_config(CONFIG)
@@ -33,8 +33,10 @@ def test_brx_preserves_the_production_task_and_camera_view():
         assert not cfg["control"][name]["enabled"]
     old = rig_geometry(original, ["right"])
     new = rig_geometry(cfg, ["right"])
+    np.testing.assert_allclose(new.T_base_in_world["right"][:3, :3], np.eye(3))
     np.testing.assert_allclose(new.T_cam_in_world[:3, :3], old.T_cam_in_world[:3, :3])
-    np.testing.assert_allclose(new.T_cam_in_world[:3, 3] - [0, 0, 0.20], old.T_cam_in_world[:3, 3])
+    rise = table_surface_z(cfg) - table_surface_z(original)
+    np.testing.assert_allclose(new.T_cam_in_world[:3, 3] - [0, 0, rise], old.T_cam_in_world[:3, 3])
     np.testing.assert_allclose(new.T_cam_in_world @ new.T_base_in_cam["right"], new.T_base_in_world["right"], atol=1e-12)
 
 
@@ -89,20 +91,29 @@ def test_front_layout_is_settled_and_grasp_pose_is_reachable(brx_env):
                 seed = q
 
 
-def test_ready_hand_matches_the_original_policy_input(brx_env):
+def test_ready_hand_keeps_policy_orientation_and_starts_nearer_the_bread(brx_env):
     reference = ServeBreadSim(load_config(None, {"mode": "single"}), render=False)
     reference.reset()
     expected = reference.arms["right"].get_T_ee_in_cam()
     actual = brx_env.arms["right"].get_T_ee_in_cam()
-    np.testing.assert_allclose(actual[:3, 3], expected[:3, 3], atol=2e-4)
     assert Rotation.from_matrix(expected[:3, :3] @ actual[:3, :3].T).magnitude() < 0.002
+    ready = brx_env.arms["right"].T_base_in_world @ brx_env.arms["right"].get_T_ee_in_base()
+    previous = reference.arms["right"].T_base_in_world @ reference.arms["right"].get_T_ee_in_base()
+    assert np.linalg.norm(ready[:3, 3] - brx_env.object_pos("bread_right")) < np.linalg.norm(
+        previous[:3, 3] - reference.object_pos("bread_right"))
 
 
 @pytest.mark.sim
 def test_perception_sees_bread_behind_the_brx_trunk(brx_env):
     from humanego_sim.perception import SimPerception
 
-    cfg = load_config(CONFIG, {"scene": {"single": {"bread": {"pose": [0.50, -0.40, 95]}}}})
+    # Keep the original occlusion regression independent of the active layout.
+    cfg = load_config(CONFIG, {
+        "rig": {"base_pose": {"right": {"position": [0.01361, -0.20, -0.32104], "rpy_deg": [0, 0, 0]}},
+                "initial_joints": {"right": [0.213166, -0.515777, -0.627511, 0.035342,
+                                             -0.619906, -0.287492, -0.916412]},
+                "table": {"height": 0.96}, "cam_height": 0.566},
+        "scene": {"single": {"bread": {"pose": [0.50, -0.40, 95]}}}})
     env = ServeBreadSim(cfg)
     try:
         env.reset()
@@ -128,8 +139,9 @@ def test_head_faces_forward_and_sees_the_front_layout(brx_env):
     camera = env.m.camera("right/head_view").id
     rotation = env.d.cam_xmat[camera].reshape(3, 3)
     forward = -rotation[:, 2]
-    assert abs(np.rad2deg(np.arctan2(forward[1], forward[0]))) < 2
-    assert forward[2] < -0.7
+    base_forward = env.arms["right"].T_world_in_base[:3, :3] @ forward
+    assert abs(np.rad2deg(np.arctan2(base_forward[1], base_forward[0]))) < 2
+    assert base_forward[2] < -0.7
     optical = rotation @ np.diag([1, -1, -1])
     focal = env.H / (2 * np.tan(np.deg2rad(env.m.cam_fovy[camera] / 2)))
     for name in env.obj_names:

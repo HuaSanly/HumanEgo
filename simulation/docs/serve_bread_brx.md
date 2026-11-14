@@ -1,28 +1,68 @@
-# BRX serve_bread 正前方布局与抓取实验
+# BRX serve_bread 正向布局与评测
 
 配置：`simulation/configs/serve_bread_brx.yaml`，默认右臂单臂。
 
-- 整机底座 `[0.01361, -0.20, -0.32104]`，保持直立、面向世界 +X。
+- 整机底座 `[0, 0, -0.32104]`，保持直立、面向世界 +X，`rpy_deg: [0, 0, 0]`。
+  不转动机器人来适配任务；盘子中心位于机身前方44 cm、左侧7 cm。
 - 头部 `pan_deg: 0`、`tilt_deg: 57`，物理相机为 `right/head_view`。
   仅在本场景中调整固定头部姿态，原 pick_cube 场景和导入模型保持原值。
-- 桌高 0.96 m，桌面世界 z=0.20 m；外置 D405 高度为世界 z=0.566 m。
+- 桌高1.01 m，桌面世界 z=0.25 m；外置D405高度为世界 z=0.616 m。
+  桌面与策略相机一同升高，保留原任务相机到桌面的标定关系。
   策略继续使用外置 D405，头部相机用于预览和录像。
 - `perception.hide_robot: true`：估计物体时，分割、深度及 DINO-SAM 输入均隐藏
   机器人，与已有的去机器人策略 RGB 一致，避免躯干和手臂遮挡面包。
   仅影响感知渲染，机器人本体、碰撞和预览仍保留。其他场景默认关闭此项。
-- 面包默认 `[0.46, -0.17, 95]`，盘子 `[0.65, -0.20, 0]`，单位为米/度。
-  盘子对齐胸口正前方的机身中线，向前留出与面包的间距。
+- 面包默认 `[0.44, -0.17, 85]`，盘子 `[0.44, 0.07, 0]`，单位为米/度。
+  物体在策略相机中的位置接近原任务的局部范围。
   物体尺寸、质量、软体参数和摩擦沿用 serve_bread。
-- 场景专用 `rig.initial_joints.right` 对齐原 Trossen 在策略相机中的起始
-  EE 位姿，回归检查要求位置差 <0.2 mm、旋转差 <0.002 rad。
-  原 pick_cube 的 BRX 待机姿态在这一布局中会让手位于很右侧，且靠近关节限位。
+- 场景专用 `rig.initial_joints.right` 保留原Trossen在策略相机中的起始
+  EE旋转（误差小于0.002 rad），起始手位向面包靠近，不再要求起始位置完全一致。
+  起始TCP约为世界 `[0.438, -0.240, 0.390]` m；基座、相机和关节姿态共同
+  调整，使右臂完成搬运时不必转动整机。安全高度仍为桌面下约2.1 cm。
 
 官方权重、网络、动作解码、`T_align` 和 IK 算法均未修改。沿用 production
 控制参数：抓取阈值 0.70、原有 latch、自动抬升和 idle-done。
 `grasp_assist`、`release_assist`、`withdrawal` 均关闭。
 权重 SHA-256：`7a90fee7dad1feb2a27c8ee6580f9811f42cdcc3836c77eafee17ab27be01385`。
 
-## 9 个位置的实际结果
+## 正向布局选择
+
+在用户要求保持机器人正对桌子后，固定整机yaw=0，比较桌高、基座平移及
+起始关节姿态。六组候选分别测试面包x=0.42/0.44/0.46 m，y=-0.17 m、
+固定盘子及推理噪声0/1/2，共54轮开发试验。选中候选实际稳定抓取9/9、
+完整放置8/9、IK拒绝0次。这三个位置用于选布局，不能当作独立成功率。
+
+正式复测冻结此配置与采样范围，使用未参与选布局的场景种子9002、50个
+新布局及推理噪声0/1/2，共150轮，输出目录为
+`simulation/runs/serve_bread_brx_straight_final_20261114/`。逐轮真实接触、
+配置、模型/代码摘要及严格成功判据都保存在报告中。
+
+150轮全部完成，无运行异常：真实持稳夹起150/150（100%），按现有判据
+完整放盘并释放84/150（56.0%），按场景bootstrap的95%区间为48.0%–64.7%。
+
+| 推理噪声种子 | 新布局数 | 持稳夹起 | 完整成功 |
+|---|---:|---:|---:|
+| 0 | 50 | 50/50 | 34/50（68%） |
+| 1 | 50 | 50/50 | 31/50（62%） |
+| 2 | 50 | 50/50 | 19/50（38%） |
+
+66次失败均为盘外放置；全组有31次IK拒绝，分布在17轮中。其中58次失败
+没有IK拒绝，因此剩余失败不能全部归因于IK求解失败。失败组最长连续持稳
+时间的中位数为12.76 s，成功组为12.58 s；抓取已经稳定，放置阶段仍需改善。
+仅10/50个布局在三种噪声下均成功，6/50个布局三次均失败。这套局部布局
+尚不能视为高可靠的完整任务方案，也不能用开发阶段的8/9代替正式结果。
+完整逐轮统计见输出目录的 `report.md`、`results.csv`、`analysis.json`，
+物体位置与成功次数分布见 `layout_results.png`。
+
+单次CLI默认包含开场掉落动画，多轮评测从静置物体开始；用新增的
+`--no-intro`复现静置条件。默认环境种子0、策略噪声7在静置复跑中完成
+抓取、放盘与释放；同配置播放掉落动画时有落在盘外的失败，不能将静置
+评测成功率直接用于动画开场。
+
+早先yaw=40°的候选已被用户否决，其未完成的复测仅保留为实验记录，
+不作为当前正向布局的结果。
+
+## 历史九位置抓取实验（调整前）
 
 以下为盘子移到胸口正前方之前的实验，盘子位置是 `[0.56, 0.10, 0]`；
 结果不代表当前盘子布局。
@@ -74,22 +114,27 @@ python simulation/scripts/evaluate.py --config simulation/configs/serve_bread_br
 python simulation/scripts/evaluate.py --out serve_bread_brx_eval_150 --resume --workers 1
 ```
 
-面包、盘子分别围绕当前配置随机换位置，范围见 `eval_serve_bread_brx.yaml`。
+面包、盘子分别在默认中心xy各±3 cm内独立换位置，面包yaw为85°±5°，
+盘子yaw固定0°；范围见 `eval_serve_bread_brx.yaml`。这是本次选择的局部
+工作区域，不代表原任务完整随机范围。
 先检查完整包围盒在桌面和策略相机视野内且物体间距至少 2 cm，不按策略运行
 结果筛选布局。同一布局的三次运行固定环境种子，仅改变推理噪声。
 每轮采用当前配置时限，从静置物体开始，不播放开场掉落动画。
 报告保存物理夹起率和完整成功率；完整成功必须满足原放盘/释放判据、真实双指
 持稳夹起及末尾夹爪实际打开至少 90%。感知隐藏机器人属于本次仿真设置。
+放盘沿用中心和高度判据：中心距盘心小于12.25 cm、面包最低点高于桌面
+3 mm、中心高于桌面不足12 cm；不要求整块面包轮廓完全位于盘沿内。
+因此成功记录仍可能靠近盘缘，不能视为居中放置质量的保证。
 
 从仓库根目录，在包含仿真依赖的环境中运行：
 
 ```bash
 conda activate GlassEgo
-python simulation/scripts/run_episode.py --config simulation/configs/serve_bread_brx.yaml --viewer
+python simulation/scripts/run_episode.py --config simulation/configs/serve_bread_brx.yaml --no-intro --viewer
 
 # 保存头部视角视频，策略输入仍为外置 D405。
 python simulation/scripts/run_episode.py --config simulation/configs/serve_bread_brx.yaml \
-  --video --camera_view right/head_view --out serve_bread_brx_head_s0
+  --no-intro --video --camera_view right/head_view --out serve_bread_brx_head_s0
 
 # 新输出目录；每个位置保存轨迹、策略输入、接触力及结果。
 python simulation/scripts/serve_bread_brx_sweep.py --duration 25 \

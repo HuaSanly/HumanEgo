@@ -35,6 +35,7 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--video", action="store_true")
     ap.add_argument("--viewer", action="store_true", help="show a native MuJoCo window while running")
+    ap.add_argument("--no-intro", action="store_true", help="start from settled objects, matching batch evaluation")
     ap.add_argument("--realtime", action="store_true", help="run policy inference in the background; implies --viewer")
     ap.add_argument("--camera_view", default="front_view")
     ap.add_argument("--duration", type=float, default=5.0, help="physics preview duration (scene-only configs)")
@@ -73,7 +74,7 @@ def main():
     from humanego_sim.runner import EpisodeRunner
     runner = EpisodeRunner(cfg, device=args.device)
     with show_simulation(runner.env, args.viewer or realtime):
-        res = runner.run(scene=scene, seed=args.seed, log_dir=log_dir)
+        res = runner.run(scene=scene, seed=args.seed, log_dir=log_dir, intro=not args.no_intro)
     print(json.dumps({"success": res.success, "per_side": res.per_side, "duration": res.duration,
                       "wall": res.wall_time}, indent=1))
     if args.video:

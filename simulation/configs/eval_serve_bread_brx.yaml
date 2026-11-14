@@ -1,7 +1,7 @@
-# Jitter both objects around the active task layout; screen full bounding boxes.
-bread_xy_jitter: [0.12, 0.20]
-plate_xy_jitter: [0.08, 0.08]
-bread_yaw_jitter_deg: 0.0
+# Local neighborhood of the BRX bread layout; screen full bounding boxes.
+bread_xy_jitter: [0.03, 0.03]
+plate_xy_jitter: [0.03, 0.03]
+bread_yaw_jitter_deg: 5.0
 plate_yaw_jitter_deg: 0.0
 table_margin: 0.01
 min_object_gap: 0.02

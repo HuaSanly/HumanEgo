@@ -30,13 +30,18 @@ class HumanEgoPolicy(PreTrainedPolicy):
             not original.single_hand
             or original.single_hand_side != "right"
             or original.action_mode != "absolute"
-            or original.frame_mode != "anchor_frame"
+            or original.frame_mode not in ("anchor_frame", "camera_frame")
             or original.pred_horizon != 50
             or original.use_pcd_features
             or original.num_inference_steps != 20
         ):
             raise ValueError(
-                "Checkpoint does not implement the HumanEgo_anchor serving baseline"
+                "HumanEgo serving requires a single right hand, absolute actions, "
+                "anchor_frame or camera_frame, 50 predictions, 20 ODE steps, and no PCD features. "
+                f"Checkpoint has single_hand={original.single_hand}, side={original.single_hand_side}, "
+                f"action_mode={original.action_mode}, frame_mode={original.frame_mode}, "
+                f"pred_horizon={original.pred_horizon}, ode_steps={original.num_inference_steps}, "
+                f"use_pcd_features={original.use_pcd_features}."
             )
         noise_path = settings.get("noise_path")
         if noise_path is None:
@@ -111,15 +116,21 @@ class HumanEgoPolicy(PreTrainedPolicy):
             prepared = batch["observation.humanego.prepared"]
         logger.info("policy_started %s ode_steps=20 prediction_steps=50", request_tag())
         scene = prepared.scene
+        reference = (
+            scene.reference_anchor if self.policy.frame_mode == "anchor_frame" else None
+        )
         x_rgb = self.policy.prepare_image(prepared.clean_bgr)
         ict, mask = self.policy.build_ict(
             {"right": scene.hand_in_cam},
             {"right": scene.gripper},
             scene.objects,
-            reference_anchor=scene.reference_anchor,
+            anchor_key=scene.model_anchor_key,
+            reference_anchor=reference,
         )
         h, w = prepared.clean_bgr.shape[:2]
-        uv = self.policy.compute_anchor_uv(scene.objects["obj1"], prepared.K, w, h)
+        uv = self.policy.compute_anchor_uv(
+            scene.objects[scene.model_anchor_key], prepared.K, w, h
+        )
         trace = current_trace()
         if trace:
             trace.array("model/image_rgb_float32.npy", x_rgb)
@@ -148,7 +159,7 @@ class HumanEgoPolicy(PreTrainedPolicy):
             )
         poses = np.stack(
             [
-                self.policy.decode_ee_in_cam(p, r, scene.reference_anchor, self.T_align)
+                self.policy.decode_ee_in_cam(p, r, reference, self.T_align)
                 for p, r in zip(pos, rot, strict=True)
             ]
         )

@@ -2,7 +2,7 @@
 
 服务端已实现双目深度、DINO/SAM2 分割、LaMa 去臂、场景更新、训练约定绘图、原策略推理和官方 LeRobot remote 接入。`policy.py` 是唯一策略实现，代码保持不变。网络、归一化、固定噪声、20 步 ODE、sigmoid grasp 与 done 解码均由它完成。
 
-使用官方 LeRobot revision `5517a326eeb9b457cfe07d59b9bfdf291799c8d9`。`humanego-policy-server` 直接读取项目配置并构造 `PolicyRunner`，使用官方 `PolicyServer`、`SessionWorker` 和 Zenoh 传输。支持单右手、absolute、anchor frame、50 步普通 chunk、30 Hz。RTC 和语言功能关闭。
+使用官方 LeRobot revision `5517a326eeb9b457cfe07d59b9bfdf291799c8d9`。`humanego-policy-server` 直接读取项目配置并构造 `PolicyRunner`，使用官方 `PolicyServer`、`SessionWorker` 和 Zenoh 传输。支持单右手、绝对动作、`anchor_frame` 和 `camera_frame`，使用 50 步普通 chunk、30 Hz。RTC 和语言功能关闭。
 
 此前版本已在 RTX 3060 上使用真实训练录制双目和 GPU 模型完成跨进程 Zenoh 回环。BRX 双目基线和校正内参由提供的相机标定计算，EE 与模型 hand 坐标系按约定重合。真机标定、闭环和任务成功率另行验收。
 
@@ -42,6 +42,8 @@ humanego-policy-server --config_path cfg/inference/params.yaml
 ```
 
 服务直接加载 `policy.ckpt` 及同目录的 `config.json` 和 `dataset_stats.json`。`policy.noise_seed` 默认是 `0`，用于生成每次启动和 reset 后都复用的固定噪声。需要使用以前保存的噪声时，在 `policy.noise_path` 指定对应的 `.npy`。修改配置后重启服务。
+
+参考坐标系由权重旁的训练 `config.json` 中的 `frame_mode` 决定。`perception.anchor_key` 指定放置区域，其余 `object_prompts` 中的物体可被抓取。对象键按训练约定排序，第一个键用于模型的物体标记、区域注意力，以及 `anchor_frame` 的固定参考。换权重时保留训练中的物体键及 `rendering.object_colors` 中对应的颜色。例如 `serve_bread` 使用 `obj1` 表示面包、`obj2` 表示盘子，因此设置 `anchor_key: obj2`。
 
 DINO、SAM2 和 LaMa 按固定 Hub revision 从缓存加载。缓存完整时可设 `HF_HUB_OFFLINE=1`。
 
@@ -114,14 +116,14 @@ deployment:
 → 机械臂分割；初始化/释放时执行物体检测和原始双目几何
 → 去臂、LaMa、保护可见物体、训练画布绘图
 → 原 policy.prepare_image() → 320×240 RGB 模型图
-→ 原 build_ict(固定 reference) / compute_anchor_uv(当前 obj1)
-→ 原 infer() / decode_ee_in_cam(同一固定 reference)
+→ 原 build_ict(训练参考坐标) / compute_anchor_uv(当前模型参考物体)
+→ 原 infer() / decode_ee_in_cam()
 → float32 [1,50,10]，连续 grasp 不变
 ```
 
-初始化必须获得 obj1 蓝色容器和 obj2 红块，每个物体至少 8 个有效三维关键点。初始 obj1 被独立复制为 reference，之后物体位置更新不会改写它。默认 `object_update_mode: events`、`joint_object_detection: true`：初始化联合检测两个物体，再单独检测机械臂，共两次 DINO，并共用一次图像预处理。联合提示按各物体的 token 范围分别计分，机械臂仍使用独立提示。之后每帧仅检测机械臂一次，并跳过双目深度计算。该模式要求未抓取物体保持静止；外力移动物体后需要 reset 重新建立场景。`continuous` 可恢复逐帧定位。
+初始化定位 `object_prompts` 的所有物体，每个物体至少需 8 个有效三维关键点。`anchor_frame` 使用初始模型参考物体的独立位姿副本，`camera_frame` 直接使用相机坐标。默认 `object_update_mode: events`、`joint_object_detection: true`，初始化联合检测两个物体，再单独检测机械臂，共两次 DINO，并共用一次图像预处理。联合提示按各物体的 token 范围分别计分，机械臂使用独立提示。稳定阶段每帧仅检测机械臂并跳过双目深度计算。该模式要求未抓取物体保持静止，外力移动物体后需要 reset 重新建立场景。`continuous` 逐帧定位。
 
-只有 obj2 可被抓取关联：实测夹爪闭合且模型 hand 与物体距离小于 0.20m 时锁定相对变换，遮挡期间用实测手位姿传播；释放后保留末次位置并恢复视觉定位。释放触发 obj2 重新检测和双目定位；失败时逐请求重试，超过 `object_ttl_s`（默认 1 秒）明确失败。主动跳过检测的静止物体不计为视觉丢失，也不伪造新的观测时间。`continuous` 模式仍保留原来的逐帧定位与 1 秒丢失超时。
+实测夹爪闭合时，服务在距离模型 hand 小于 0.20 m 的可抓取物体中选择最近的一个，锁定相对变换。遮挡期间用实测手位姿传播，释放后重新检测和双目定位该物体。定位失败时逐请求重试，超过 `object_ttl_s`（默认 1 秒）明确失败。事件模式将主动跳过检测的静止物体沿用到下次检测，`continuous` 模式逐帧定位并检查丢失超时。
 
 每帧 SAM 只编码一次 RGB 图，再将物体和双臂/夹爪框批量解码一次，按框所属类别分别合并 mask。SAM 保留 1024 输入。稳定阶段的物体框由当前三维关键点投影产生，因此物体保护 mask 仍逐帧分割，不复用过时的像素坐标；抓取时投影随实测 EE 移动。物体选择对应单实例，去臂取所有候选的 mask 并集。LaMa 使用 BGR、512×512、9×9 膨胀两次及训练侧 Gaussian 融合；修复区域保护可见物体。空去臂 mask 跳过修复并记录 `empty_mask`，不会记录为 `inpainted`。
 

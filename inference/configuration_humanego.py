@@ -1,4 +1,4 @@
-"""Native LeRobot configuration for the fixed right-hand anchor baseline."""
+"""Native LeRobot configuration for the right-hand serving interface."""
 
 from dataclasses import dataclass
 

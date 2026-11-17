@@ -165,16 +165,18 @@ class EmptyEngine:
         raise AssertionError("Empty mask must skip LaMa")
 
 
-def scene_perception():
+def scene_perception(placement_key="obj1"):
     now = [0.0]
+    cfg = config()
+    cfg.perception["anchor_key"] = placement_key
     perception = Perception(
-        config(), segmentation=object(), inpainter=EmptyEngine(), clock=lambda: now[0]
+        cfg, segmentation=object(), inpainter=EmptyEngine(), clock=lambda: now[0]
     )
     objects = {
         "obj1": ObjectState(pose(-0.3), np.zeros((8, 3), np.float32)),
         "obj2": ObjectState(pose(0), np.zeros((8, 3), np.float32)),
     }
-    perception.observe = lambda obs: None
+    perception.observe = lambda obs: {}
     perception._locate = lambda pts, existing=None: deepcopy(objects)
     return perception, objects, now
 
@@ -221,6 +223,21 @@ def test_non_grasped_anchor_can_never_latch():
     p, objects, _ = scene_perception()
     scene = p.initialize_scene(observation(x=-0.3, gripper=1))
     assert scene.latched_object is None
+
+
+def test_placement_key_can_differ_from_model_anchor():
+    p, _, now = scene_perception(placement_key="obj2")
+    scene = p.initialize_scene(observation(gripper=1))
+    assert scene.model_anchor_key == "obj1"
+    assert scene.latched_object is None
+    fixed = scene.reference_anchor.T_in_cam.copy()
+    now[0] = 0.1
+    scene = p.update_scene(observation(x=-0.3, gripper=1), scene)
+    assert scene.latched_object == "obj1"
+    now[0] = 0.2
+    scene = p.update_scene(observation(x=-0.2, gripper=1), scene)
+    assert scene.objects["obj1"].T_in_cam[0, 3] == pytest.approx(-0.2)
+    np.testing.assert_array_equal(scene.reference_anchor.T_in_cam, fixed)
 
 
 def test_empty_arm_mask_and_render_axis():

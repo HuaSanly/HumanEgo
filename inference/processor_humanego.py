@@ -133,6 +133,8 @@ class HumanEgoProcessor:
                 "scene.json",
                 {
                     "hand_in_cam": scene.hand_in_cam.tolist(),
+                    "placement_key": self.config.perception["anchor_key"],
+                    "model_anchor_key": scene.model_anchor_key,
                     "reference_anchor": scene.reference_anchor.T_in_cam.tolist(),
                     "latched_object": scene.latched_object,
                     "T_object_in_hand": None

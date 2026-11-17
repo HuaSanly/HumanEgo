@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Any
 
 import numpy as np
@@ -81,7 +82,24 @@ def load_config(path: str | Path) -> InferenceConfig:
         if not isinstance(intrinsics.get(side), dict):
             raise ValueError(f"intrinsics.{side} must be a mapping with K")
 
-    perception = values["perception"]
+    perception = dict(values["perception"])
+    prompts = perception.get("object_prompts")
+    reserved_names = {"arms", "hand", "self", "name", "file", "allow_pickle"}
+    if not isinstance(prompts, dict) or not prompts or any(
+        not isinstance(key, str)
+        or re.fullmatch(r"[A-Za-z0-9_-]+", key) is None
+        or key in reserved_names
+        or not isinstance(prompt, str)
+        or not prompt.strip()
+        for key, prompt in prompts.items()
+    ):
+        raise ValueError(
+            "perception.object_prompts must map object names (letters, digits, '_' or '-') "
+            f"to nonempty prompts; reserved names: {', '.join(sorted(reserved_names))}"
+        )
+    anchor_key = perception.setdefault("anchor_key", "obj1")
+    if not isinstance(anchor_key, str) or anchor_key not in prompts:
+        raise ValueError("perception.anchor_key must name an entry in object_prompts")
     if perception.get("object_update_mode", "continuous") not in (
         "continuous",
         "events",
@@ -131,7 +149,7 @@ def load_config(path: str | Path) -> InferenceConfig:
         source=source,
         policy=policy,
         camera=camera,
-        perception=dict(values["perception"]),
+        perception=perception,
         deployment=deployment,
         intrinsics=intrinsics,
         extrinsics=_read_yaml(Path(camera["extrinsics_path"])),

@@ -47,7 +47,7 @@ class Observation:
 class SceneState:
     """Current entities and an independent, fixed episode reference.
 
-    reference_anchor must own a copy of the initial anchor pose; moving an
+    reference_anchor must own a copy of the initial model anchor pose; moving an
     object must never update this reference. hand_in_cam uses the MODEL hand
     convention, after applying T_EE_from_hand to the measured EE pose.
     """
@@ -60,6 +60,7 @@ class SceneState:
     T_object_in_hand: np.ndarray | None = None
     last_seen: dict[str, float] = field(default_factory=dict)
     relocalization_started: dict[str, float] = field(default_factory=dict)
+    model_anchor_key: str = "obj1"
 
 
 @dataclass(frozen=True)

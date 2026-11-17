@@ -114,13 +114,16 @@ def render_scene(
     if diagnostics is not None:
         diagnostics["hand"] = hand_stats
     for key, obj in scene.objects.items():
+        default_color = TRAINING_RENDERING["object_colors"][
+            "obj1" if key == scene.model_anchor_key else "obj2"
+        ]
         object_stats = _draw(
             image,
             obj.kpts_local,
             obj.T_in_cam,
             K,
             opts["object_radius"],
-            [opts["object_colors"][key]] * len(obj.kpts_local),
+            [opts["object_colors"].get(key, default_color)] * len(obj.kpts_local),
             opts["white_core_radius"],
         )
         if diagnostics is not None:

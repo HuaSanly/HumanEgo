@@ -78,20 +78,22 @@ def main():
     wrapped = adapter.predict_action_chunk(prepared)[0].cpu().numpy()
     p = adapter.policy
     scene = prepared.scene
+    reference = scene.reference_anchor if p.frame_mode == "anchor_frame" else None
     x = p.prepare_image(prepared.clean_bgr)
     ict, mask = p.build_ict(
         {"right": scene.hand_in_cam},
         {"right": scene.gripper},
         scene.objects,
-        reference_anchor=scene.reference_anchor,
+        anchor_key=scene.model_anchor_key,
+        reference_anchor=reference,
     )
     h, w = prepared.clean_bgr.shape[:2]
-    uv = p.compute_anchor_uv(scene.objects["obj1"], prepared.K, w, h)
+    uv = p.compute_anchor_uv(scene.objects[scene.model_anchor_key], prepared.K, w, h)
     trajectory, done = p.infer(x, ict, mask, uv)
     pos, rot, grasp = trajectory["right"]
     poses = np.stack(
         [
-            p.decode_ee_in_cam(a, b, scene.reference_anchor, adapter.T_align)
+            p.decode_ee_in_cam(a, b, reference, adapter.T_align)
             for a, b in zip(pos, rot)
         ]
     )
@@ -103,7 +105,9 @@ def main():
     assert np.any((wrapped[:, -1] > 0) & (wrapped[:, -1] < 1))
     assert adapter.model is p.model
     assert p.noise is adapter.fixed_noise
-    protected = processor.perception.masks["obj1"] | processor.perception.masks["obj2"]
+    protected = np.logical_or.reduce(
+        [processor.perception.masks[key] for key in scene.objects]
+    )
     cleaned = processor.perception.erase_arms(prepared.frame)
     original = cv2.cvtColor(prepared.frame.left_rgb, cv2.COLOR_RGB2BGR)
     np.testing.assert_array_equal(cleaned[protected], original[protected])

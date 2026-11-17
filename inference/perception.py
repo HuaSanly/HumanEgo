@@ -366,6 +366,10 @@ class Perception:
         clock=time.monotonic,
     ):
         self.config = config
+        self.placement_key = config.perception["anchor_key"]
+        self.object_keys = tuple(sorted(config.perception["object_prompts"]))
+        # DatasetGen selects the first sorted object as the model anchor.
+        self.model_anchor_key = self.object_keys[0]
         self.stereo = StereoDepthEstimator(config)
         self.segmentation = (
             segmentation if segmentation is not None else Segmentation(config)
@@ -379,9 +383,11 @@ class Perception:
         self.masks = None
         self.diagnostics = {}
 
-    def observe(self, observation, object_keys=("obj1", "obj2"), scene=None):
+    def observe(self, observation, object_keys=None, scene=None):
         """The original stereo and segmentation share one capture, before inpainting."""
         start = time.perf_counter()
+        if object_keys is None:
+            object_keys = self.object_keys
         prompts = {
             key: self.config.perception["object_prompts"][key] for key in object_keys
         }
@@ -450,16 +456,19 @@ class Perception:
         from preprocess.OrientAnything import estimate_frame_pca1
 
         objects = {}
-        for key in ("obj1", "obj2"):
+        for key in self.object_keys:
             pts = points.get(key, [])
             if len(pts) < 8:
                 continue
-            anchor = objects.get("obj1") or (existing or {}).get("obj1")
-            if key == "obj2" and anchor is None:
+            is_anchor = key == self.model_anchor_key
+            anchor = objects.get(self.model_anchor_key) or (existing or {}).get(
+                self.model_anchor_key
+            )
+            if not is_anchor and anchor is None:
                 continue
             T, _ = estimate_frame_pca1(
                 pts,
-                is_anchor=key == "obj1",
+                is_anchor=is_anchor,
                 anchor_center_cam=None if anchor is None else anchor.T_in_cam[:3, 3],
             )
             if not np.isfinite(T).all() or not np.allclose(
@@ -472,7 +481,7 @@ class Perception:
 
     def initialize_scene(self, observation: Observation) -> SceneState:
         objects = self._locate(self.observe(observation))
-        missing = {"obj1", "obj2"} - objects.keys()
+        missing = set(self.object_keys) - objects.keys()
         if missing:
             raise ValueError(
                 f"Cannot initialize scene: missing valid metric objects {sorted(missing)}; {self.diagnostics}"
@@ -483,10 +492,11 @@ class Perception:
         )
         scene = SceneState(
             objects,
-            deepcopy(objects["obj1"]),
+            deepcopy(objects[self.model_anchor_key]),
             hand,
             observation.robot.gripper,
             last_seen={key: now for key in objects},
+            model_anchor_key=self.model_anchor_key,
         )
         self._associate(scene, now)
         logger.info("Scene initialized: fixed reference copied; %s", self.diagnostics)
@@ -516,6 +526,9 @@ class Perception:
             )
         else:
             points = self.observe(observation)
+        if scene.latched_object is not None:
+            # Other objects use the held object's propagated position for orientation.
+            points.pop(scene.latched_object, None)
         visible = self._locate(points, scene.objects)
         for key, obj in visible.items():
             if key != scene.latched_object:
@@ -530,22 +543,22 @@ class Perception:
                 raise ValueError(f"{key}: visual localization expired after {ttl}s")
         return scene
 
-    @staticmethod
-    def _associate(scene, now, require_fresh=True):
+    def _associate(self, scene, now, require_fresh=True):
         if scene.latched_object is not None or scene.gripper <= 0.5:
             return
         # Event mode assumes stationary unheld objects; pending relocation is untrusted.
-        if (
-            "obj2" not in scene.relocalization_started
-            and (not require_fresh or scene.last_seen["obj2"] == now)
-            and np.linalg.norm(
-                scene.objects["obj2"].T_in_cam[:3, 3] - scene.hand_in_cam[:3, 3]
-            )
-            < 0.20
-        ):
-            scene.latched_object = "obj2"
+        distances = {
+            key: np.linalg.norm(obj.T_in_cam[:3, 3] - scene.hand_in_cam[:3, 3])
+            for key, obj in scene.objects.items()
+            if key != self.placement_key
+            and key not in scene.relocalization_started
+            and (not require_fresh or scene.last_seen[key] == now)
+        }
+        closest = min(distances, key=distances.get, default=None)
+        if closest is not None and distances[closest] < 0.20:
+            scene.latched_object = closest
             scene.T_object_in_hand = (
-                np.linalg.inv(scene.hand_in_cam) @ scene.objects["obj2"].T_in_cam
+                np.linalg.inv(scene.hand_in_cam) @ scene.objects[closest].T_in_cam
             )
 
     def erase_arms(self, frame: StereoFrame) -> np.ndarray:
@@ -554,7 +567,7 @@ class Perception:
                 "Scene measurement must precede inpainting for this capture"
             )
         bgr = cv2.cvtColor(frame.left_rgb, cv2.COLOR_RGB2BGR)
-        protected = self.masks["obj1"] | self.masks["obj2"]
+        protected = np.logical_or.reduce([self.masks[key] for key in self.object_keys])
         mask = self.masks["arms"] & ~protected
         trace = current_trace()
         if trace:

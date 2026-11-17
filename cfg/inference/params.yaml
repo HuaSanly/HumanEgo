@@ -105,3 +105,7 @@ deployment:
   mode: chunk
   action_fps: 30.0
   listen_endpoint: tcp/0.0.0.0:7447
+  trajectory_smoothing:
+    enabled: false
+    alpha_pos: 0.5
+    alpha_rot: 0.5

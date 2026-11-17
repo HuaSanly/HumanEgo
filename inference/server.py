@@ -121,6 +121,9 @@ def load_runner(
         "features": [asdict(feature) for feature in cfg.features],
         "action_feature": asdict(cfg.action_feature),
     }
+    smoothing = config.deployment.get("trajectory_smoothing", {})
+    if smoothing.get("enabled", False):
+        fingerprint["trajectory_smoothing"] = smoothing
     identity = "sha256:" + hashlib.sha256(
         json.dumps(fingerprint, sort_keys=True, allow_nan=False).encode("utf-8")
     ).hexdigest()

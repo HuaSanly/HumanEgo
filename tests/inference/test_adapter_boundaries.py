@@ -31,6 +31,7 @@ def adapter_input(frame_mode="anchor_frame"):
     original.infer.return_value = ({"right": (pos, rot, grasp)}, 0.2)
     adapter.policy = original
     adapter.T_align = np.eye(4)
+    adapter.trajectory_smoothing = {}
     image = np.zeros((480, 640, 3), np.uint8)
     obj = ObjectState(np.eye(4))
     scene = SceneState(
@@ -93,7 +94,33 @@ def test_camera_frame_checkpoint_can_be_loaded(monkeypatch):
         model=torch.nn.Identity(),
     )
     monkeypatch.setattr(modeling_humanego, "ICTPolicy", Mock(return_value=original))
-    serving = Mock(policy={"noise_seed": 0}, extrinsics={"T_EE_from_hand": np.eye(4)})
+    serving = Mock(
+        policy={"noise_seed": 0}, extrinsics={"T_EE_from_hand": np.eye(4)}, deployment={}
+    )
     adapter = HumanEgoPolicy(HumanEgoConfig(device="cpu", push_to_hub=False), serving)
     assert adapter.policy is original
     assert adapter.chunk_inference_spec().execution_steps == 50
+
+
+def test_smoothing_starts_from_each_measured_ee_pose(monkeypatch):
+    adapter, prepared, grasp = adapter_input()
+    adapter.trajectory_smoothing = {"enabled": True, "alpha_pos": 0.5, "alpha_rot": 0.5}
+    adapter.T_align[0, 3] = 0.1
+    prepared.scene.hand_in_cam[0, 3] = 0.1
+    target = np.eye(4)
+    target[:2, :2] = [[0, -1], [1, 0]]
+    target[0, 3] = 0.4
+    adapter.policy.decode_ee_in_cam.return_value = target
+    record_done = Mock()
+    monkeypatch.setattr(modeling_humanego, "record_done_probability", record_done)
+
+    actions = adapter.predict_action_chunk(prepared).numpy()[0]
+    np.testing.assert_allclose(actions[:2, 0], [0.2, 0.3])
+    cos, sin = np.cos(np.pi / 4), np.sin(np.pi / 4)
+    np.testing.assert_allclose(actions[0, 3:9], [cos, -sin, sin, cos, 0, 0])
+    np.testing.assert_array_equal(actions[:, -1], grasp[:, 0])
+    record_done.assert_called_once_with(0.2)
+
+    prepared.scene.hand_in_cam[0, 3] = 0.3
+    actions = adapter.predict_action_chunk(prepared).numpy()[0]
+    np.testing.assert_allclose(actions[:2, 0], [0.3, 0.35])

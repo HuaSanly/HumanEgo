@@ -7,6 +7,7 @@ import numpy as np
 import torch
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.inference import ChunkPolicySpec, ExecutionMode
+from scipy.spatial.transform import Rotation, Slerp
 
 from .config import InferenceConfig
 from .configuration_humanego import HumanEgoConfig
@@ -16,6 +17,24 @@ from .policy import ICTPolicy
 from .runtime_logging import record_done_probability, request_tag
 
 logger = logging.getLogger(__name__)
+
+
+def _smooth_ee_poses(poses, measured_ee, *, alpha_pos, alpha_rot):
+    """Apply position EMA and rotation Slerp from the measured EE pose."""
+    smoothed = poses.copy()
+    if alpha_pos:
+        previous_position = measured_ee[:3, 3]
+        for position in smoothed[:, :3, 3]:
+            position[:] = alpha_pos * previous_position + (1 - alpha_pos) * position
+            previous_position = position
+    if alpha_rot:
+        previous_rotation = Rotation.from_matrix(measured_ee[:3, :3])
+        targets = Rotation.from_matrix(poses[:, :3, :3])
+        for index, target in enumerate(targets):
+            keyframes = Rotation.concatenate((previous_rotation, target))
+            previous_rotation = Slerp([0.0, 1.0], keyframes)(1 - alpha_rot)
+            smoothed[index, :3, :3] = previous_rotation.as_matrix()
+    return smoothed
 
 
 class HumanEgoPolicy(PreTrainedPolicy):
@@ -71,6 +90,9 @@ class HumanEgoPolicy(PreTrainedPolicy):
         self.register_buffer("fixed_noise", original.noise, persistent=False)
         self.T_align = np.asarray(
             serving_config.extrinsics["T_EE_from_hand"], np.float32
+        )
+        self.trajectory_smoothing = serving_config.deployment.get(
+            "trajectory_smoothing", {}
         )
         self.eval()
 
@@ -181,6 +203,18 @@ class HumanEgoPolicy(PreTrainedPolicy):
             raise ValueError(
                 "ICTPolicy produced a non-finite or malformed action chunk"
             )
+        smoothing = self.trajectory_smoothing
+        if smoothing.get("enabled", False):
+            # The scene stores the measured EE pose in the model hand convention.
+            measured_ee = scene.hand_in_cam @ np.linalg.inv(self.T_align)
+            smoothed = _smooth_ee_poses(
+                poses,
+                measured_ee,
+                alpha_pos=smoothing["alpha_pos"],
+                alpha_rot=smoothing["alpha_rot"],
+            )
+            actions[:, :3] = smoothed[:, :3, 3]
+            actions[:, 3:9] = smoothed[:, :3, :2].reshape(50, 6)
         record_done_probability(float(done))
         logger.info(
             "policy_completed %s done=%s inference_s=%.4f grasp_range=[%.5f,%.5f] first_action=%s last_action=%s",

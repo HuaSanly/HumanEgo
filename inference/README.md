@@ -47,6 +47,12 @@ humanego-policy-server --config_path cfg/inference/params.yaml
 
 DINO、SAM2 和 LaMa 按固定 Hub revision 从缓存加载。缓存完整时可设 `HF_HUB_OFFLINE=1`。
 
+### 动作轨迹平滑
+
+`deployment.trajectory_smoothing.enabled` 默认是 `false`。设为 `true` 并重启后，服务从每次观测的实测末端位姿出发，对 50 步目标位置做 EMA，对姿态做 Slerp。`alpha_pos` 和 `alpha_rot` 表示上一平滑位姿的权重，默认均为 `0.5`，取值为 `[0, 1)`。`0` 直通对应分量。权重越大，位姿响应越慢。夹爪概率、`done_prob` 和 30 Hz 动作频率沿用原有约定。
+
+回放时可开启 `full` 诊断，用 `output/predicted_ee_actions.npy` 和 `output/published_actions.npy` 对比解码预测与已发布动作，检查相邻点的位移、转角和夹爪闭合时的末端位置。
+
 ## 实时运行日志
 
 在 `cfg/inference/params.yaml` 中设置 `deployment.log_level`。服务启动时在 `deployment.log_dir` 下建立独立的 `run_*` 目录，默认位于 `runs/inference/`。`server.log` 从启动开始记录文本日志。预热前写入一份 `config.json`，包含解析后的配置和标定、权重及配套文件的路径和 SHA-256、固定噪声摘要，以及远程服务使用的模型标识。
@@ -58,7 +64,7 @@ DINO、SAM2 和 LaMa 按固定 Hub revision 从缓存加载。缓存完整时可
 | `observation_received` | 官方协议已解码观测；列出观测 ID、feature 形状及 dtype，尚不表示通过校验 |
 | `inference_started` / `observation_validated` | worker 开始处理；数据校验通过，输出实测 EE 位置和夹爪状态 |
 | `perception_completed` / `policy_started` | 感知完成及耗时；开始策略预测 |
-| `policy_completed` | done、耗时、grasp 范围、预测首末动作；仍是完整 50 步预测摘要 |
+| `policy_completed` | done、耗时、grasp 范围，以及交给 runner 的 50 步轨迹的首末动作 |
 | `action_ready` | 官方 runner 整理后的实际动作块已生成，列出形状和处理耗时 |
 | `action_published` | 已调用 Zenoh 发布，列出请求、动作形状、字节数和官方阶段耗时；`delivery_ack=false` 表示没有客户端接收或执行确认 |
 | `inference_failed` / `error_published` / `reply_publish_failed` | 推理异常、向客户端发布错误或传输发布失败 |

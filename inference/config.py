@@ -144,6 +144,21 @@ def load_config(path: str | Path) -> InferenceConfig:
         deployment["diagnostic_dir"] = str(
             _resolve_path(deployment["diagnostic_dir"], source)
         )
+    smoothing = deployment.get("trajectory_smoothing", {})
+    if not isinstance(smoothing, dict):
+        raise ValueError("deployment.trajectory_smoothing must be a mapping")
+    smoothing_defaults = {"enabled": False, "alpha_pos": 0.5, "alpha_rot": 0.5}
+    if smoothing.keys() - smoothing_defaults.keys():
+        raise ValueError("deployment.trajectory_smoothing has unknown settings")
+    smoothing = smoothing_defaults | smoothing
+    if type(smoothing["enabled"]) is not bool:
+        raise ValueError("deployment.trajectory_smoothing.enabled must be a boolean")
+    for name in ("alpha_pos", "alpha_rot"):
+        alpha = smoothing[name]
+        if type(alpha) not in (int, float) or not 0 <= alpha < 1:
+            raise ValueError(f"deployment.trajectory_smoothing.{name} must be in [0, 1)")
+        smoothing[name] = float(alpha)
+    deployment["trajectory_smoothing"] = smoothing
 
     return InferenceConfig(
         source=source,

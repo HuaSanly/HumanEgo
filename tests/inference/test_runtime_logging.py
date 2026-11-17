@@ -9,12 +9,13 @@ import pytest
 
 from lerobot.remote_inference import SessionWorker
 from lerobot.remote_inference.protocol import Envelope, MessageType
-from lerobot.remote_inference.codec import encode_message
+from lerobot.remote_inference.codec import decode_message, encode_message
 from lerobot.transport import ZenohTransport
 from lerobot_policy_humanego import server
 from lerobot_policy_humanego.runtime_logging import (
     LoggedSessionWorker,
     LoggedZenohTransport,
+    record_done_probability,
     request_tag,
 )
 
@@ -63,6 +64,25 @@ def test_receive_log_precedes_admission(caplog):
     assert "frame\\n7" in caplog.text
     assert "frame\n7" not in caplog.text
     assert "action_ready" not in caplog.text
+
+
+def test_done_probability_travels_with_the_action_and_is_request_scoped():
+    worker = LoggedSessionWorker.__new__(LoggedSessionWorker)
+    worker.trace_root = None
+    actions = np.zeros((3, 10), np.float32)
+
+    def execute(self, request):
+        if "done_prob" in request.body:
+            record_done_probability(request.body["done_prob"])
+        return request.reply(MessageType.ACTION, {"canonical_actions": actions})
+
+    with patch.object(SessionWorker, "_execute", execute):
+        reply = worker._execute(message(body={"done_prob": 0.995}))
+        next_reply = worker._execute(message())
+    decoded = decode_message(encode_message(reply))
+    assert decoded.body["done_prob"] == 0.995
+    np.testing.assert_array_equal(decoded.body["canonical_actions"], actions)
+    assert "done_prob" not in next_reply.body
 
 
 @pytest.mark.parametrize("failed", [False, True])

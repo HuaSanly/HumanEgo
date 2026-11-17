@@ -148,6 +148,6 @@ LaMa 默认 `static_batch: true`、`cuda_graph: true`：固定 batch=1，在启�
 
 ## 保留行为和边界
 
-训练 grasp target 与原推理 sigmoid 的关系仍待真机开合样本核验。本轮验证样本的连续输出约在 0.50–0.73，服务端没有通过修改算法或阈值处理这个现象。done 仅记录日志。几何/软件回归不代表 BRX 标定精度或任务成功率。
+训练 grasp target 与原推理 sigmoid 的关系仍待真机开合样本核验。本轮验证样本的连续输出约在 0.50–0.73，服务端没有通过修改算法或阈值处理这个现象。模型的完成概率作为 `done_prob` 随动作块返回，由客户端判断该轮何时结束。几何/软件回归不代表 BRX 标定精度或任务成功率。
 
 仿真继续共享 `inference.policy.ICTPolicy` 和兼容的 `ObjectState`。旧相机辅助代码保存在 `simulation/humanego_sim/legacy_inference/`，新服务端不依赖它们。

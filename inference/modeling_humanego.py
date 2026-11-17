@@ -13,7 +13,7 @@ from .configuration_humanego import HumanEgoConfig
 from .data_types import PreparedObservation
 from .diagnostics import current_trace
 from .policy import ICTPolicy
-from .runtime_logging import request_tag
+from .runtime_logging import record_done_probability, request_tag
 
 logger = logging.getLogger(__name__)
 
@@ -165,11 +165,12 @@ class HumanEgoPolicy(PreTrainedPolicy):
         if (
             actions.shape != (50, 10)
             or not np.isfinite(actions).all()
-            or not np.isfinite(done)
+            or not 0.0 <= done <= 1.0
         ):
             raise ValueError(
                 "ICTPolicy produced a non-finite or malformed action chunk"
             )
+        record_done_probability(float(done))
         logger.info(
             "policy_completed %s done=%s inference_s=%.4f grasp_range=[%.5f,%.5f] first_action=%s last_action=%s",
             request_tag(),

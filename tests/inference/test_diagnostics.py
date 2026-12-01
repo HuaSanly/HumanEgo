@@ -199,6 +199,28 @@ def test_stereo_output_survives_object_localization_failure(tmp_path):
     np.testing.assert_array_equal(saved["obj1"], points)
 
 
+def test_full_trace_records_disabled_arm_erasure_without_arm_mask(tmp_path):
+    from lerobot_policy_humanego.perception import Perception
+    from test_geometry_scene import config as scene_config, observation
+
+    cfg = scene_config()
+    cfg.perception["erase_arms"] = False
+    perception = Perception(cfg, segmentation=object())
+    obs = observation()
+    request = input_message()
+    with record_request(tmp_path, request):
+        perception.observe(obs, object_keys=())
+        perception.erase_arms(obs.frame)
+
+    folder = trace_path(tmp_path, request)
+    assert perception.masks == {}
+    assert json.loads((folder / "lama/status.json").read_text()) == {
+        "requested": False,
+        "reason": "arm_erasure_disabled",
+    }
+    assert json.loads((folder / "request.json").read_text())["status"] == "completed"
+
+
 def test_lama_input_survives_inference_failure(tmp_path):
     from lerobot_policy_humanego.perception import Inpainter
 

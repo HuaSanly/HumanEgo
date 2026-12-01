@@ -2,6 +2,8 @@
 policy:
   ckpt: ../../runs/pick_cube/HumanEgo_anchor/latest.pt
   num_inference_steps: 20
+  ode_cache: true
+  cuda_graph: true
   device: cuda
   noise_seed: 0
   noise_path: null
@@ -24,6 +26,9 @@ perception:
   object_prompts:
     obj1: a blue plastic container .
     obj2: a red block .
+  # false skips arm DINO/SAM2/LaMa and startup LaMa loading.
+  # Object localization and 2D gripper/object rendering remain available.
+  erase_arms: true
   erase_prompt: a robot arm . a robot gripper .
   segmentation:
     dino_model_id: IDEA-Research/grounding-dino-tiny

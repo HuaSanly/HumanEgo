@@ -1,8 +1,9 @@
-"""Boundary failures use a stub; neural/ODE parity is checked by run_gpu_validation."""
+"""Adapter boundaries and CPU regression checks for the cached ODE."""
 
 from dataclasses import replace
+import json
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -20,6 +21,8 @@ from lerobot_policy_humanego import modeling_humanego
 from lerobot_policy_humanego.config import load_config
 from lerobot_policy_humanego.configuration_humanego import HumanEgoConfig
 from lerobot_policy_humanego.modeling_humanego import HumanEgoPolicy, _assist_grasp_poses
+from lerobot_policy_humanego.policy import ICTPolicy
+from training.FlowMatchingModel import FlowMatchingModel
 
 
 PARAMS = Path(__file__).resolve().parents[2] / "cfg/inference/params.yaml"
@@ -109,6 +112,86 @@ def test_camera_frame_checkpoint_can_be_loaded(monkeypatch):
     adapter = HumanEgoPolicy(HumanEgoConfig(device="cpu", push_to_hub=False), serving)
     assert adapter.policy is original
     assert adapter.chunk_inference_spec().execution_steps == 50
+
+
+@pytest.mark.parametrize("pre_norm", [True, False])
+@pytest.mark.parametrize("region_attn", [True, False])
+@pytest.mark.parametrize("done_in_flow", [True, False])
+@torch.no_grad()
+def test_cached_ode_matches_forward_loop(pre_norm, region_attn, done_in_flow):
+    generator = torch.Generator().manual_seed(42)
+    model = FlowMatchingModel(
+        pred_horizon=5, max_ict=3, img_size=(8, 12), patch_size=4,
+        vision_embed_dim=16, num_decoder_layers=2, num_heads=4,
+        use_pre_norm=pre_norm, use_region_attn=region_attn, use_done_in_flow=done_in_flow,
+    ).eval()
+    inputs = dict(
+        x_rgb=torch.rand(2, 3, 8, 12, generator=generator),
+        x_ict=torch.randn(2, 3, model.ict_dim, generator=generator),
+        ict_mask=torch.tensor([[True, False, False], [True, True, False]]),
+        x_pcd=torch.randn(2, 3, 64, 3, generator=generator),
+        anchor_uv=torch.rand(2, 2, generator=generator) if region_attn else None,
+    )
+    noise = torch.randn(2, 5, model.action_dim, generator=generator)
+    original = noise.clone()
+    steps = 20
+    for step in range(steps):
+        out = model(**inputs, x_t=original, t=torch.full((2, 1), step * (1 / steps)))
+        original = original + out["v_pred"] * (1 / steps)
+
+    with (
+        patch.object(model.head_2d_trace, "forward", side_effect=AssertionError),
+        patch.object(model.head_future_state, "forward", side_effect=AssertionError),
+    ):
+        cached, done = model.solve_ode_cached(
+            **inputs, noise=noise, num_inference_steps=steps,
+        )
+    assert torch.allclose(cached, original, atol=1e-5, rtol=1e-5)
+    if done_in_flow:
+        assert done is None and "done_logit" not in out
+    else:
+        assert torch.allclose(done, out["done_logit"], atol=1e-5, rtol=1e-5)
+    assert {"grid_x", "grid_y"}.isdisjoint(model.state_dict())
+
+
+@pytest.mark.parametrize("done_in_flow", [True, False])
+def test_ict_policy_cached_ode_and_graph_cpu_fallback(tmp_path, done_in_flow):
+    architecture = {
+        "single_hand": True, "pred_horizon": 5, "max_ict": 3,
+        "patch_size": 4, "vision_embed_dim": 16, "num_decoder_layers": 2, "num_heads": 4,
+        "use_pcd_features": False, "use_aux_obj_dynamics": False,
+        "use_aux_visual_foresight": True, "use_aux_temporal_contrastive": True,
+        "use_region_attn": True, "use_done_in_flow": done_in_flow,
+    }
+    model = FlowMatchingModel(**architecture, img_size=(8, 12))
+    checkpoint = tmp_path / "latest.pt"
+    torch.save({"model": model.state_dict()}, checkpoint)
+    (tmp_path / "config.json").write_text(json.dumps(architecture | {"image_size": [8, 12]}))
+    (tmp_path / "dataset_stats.json").write_text(
+        json.dumps({"pos": {"mean": [0, 0, 0], "std": [1, 1, 1]}})
+    )
+    policy = ICTPolicy({"ckpt": str(checkpoint), "num_inference_steps": 20}, device="cpu")
+    assert policy.ode_cache is True
+    assert policy.cuda_graph is False
+    generator = torch.Generator().manual_seed(43)
+    policy.noise = torch.randn(1, 5, policy.action_dim, generator=generator)
+    inputs = (
+        torch.rand(1, 3, 8, 12, generator=generator),
+        torch.randn(1, 3, policy.ict_dim, generator=generator),
+        torch.tensor([[True, True, False]]),
+        torch.tensor([[0.4, 0.7]]),
+    )
+    policy.ode_cache = False
+    expected, expected_done = policy.infer(*inputs)
+    policy.ode_cache = True
+    for graph in (False, True):
+        policy.cuda_graph = graph
+        with torch.inference_mode():
+            actual, actual_done = policy.infer(*inputs)
+        assert policy._ode_graph_state is None
+        for a, b in zip(actual["right"], expected["right"], strict=True):
+            np.testing.assert_allclose(a, b, atol=1e-5, rtol=1e-5)
+        assert actual_done == pytest.approx(expected_done, abs=1e-5, rel=1e-5)
 
 
 def test_smoothing_starts_from_each_measured_ee_pose(monkeypatch):

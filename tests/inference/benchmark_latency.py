@@ -15,6 +15,7 @@ import numpy as np
 import torch
 from lerobot.inference import ExecutionMode, ObservationSnapshot
 from lerobot_policy_humanego.config import load_config
+from lerobot_policy_humanego.perception import Inpainter
 from lerobot_policy_humanego.server import load_runner, server_config
 
 
@@ -22,6 +23,17 @@ def summary(values):
     return {
         "mean_ms": float(np.mean(values) * 1000),
         "p95_ms": float(np.percentile(values, 95) * 1000),
+    }
+
+
+def mask_iou(masks, reference):
+    return {
+        key: float(
+            np.logical_and(mask, reference[key]).sum()
+            / max(1, np.logical_or(mask, reference[key]).sum())
+        )
+        for key, mask in masks.items()
+        if key in reference
     }
 
 
@@ -35,7 +47,7 @@ def main():
     )
     parser.add_argument("--requests", type=int, default=10)
     parser.add_argument(
-        "--settings", type=Path, help="JSON list of perception overrides"
+        "--settings", type=Path, help="JSON list of perception and ODE overrides"
     )
     parser.add_argument(
         "--diagnostics", choices=["off", "canvas", "full"], default="off"
@@ -88,6 +100,7 @@ def main():
         "observation.state": data["state"],
     }
     stages = defaultdict(float)
+    captured = {}
 
     def timed(fn, name):
         @wraps(fn)
@@ -97,6 +110,10 @@ def main():
             value = fn(*a, **kw)
             torch.cuda.synchronize()
             stages[name] += time.perf_counter() - start
+            if name == "render":
+                captured.update(clean=a[0], canvas=value)
+            elif name == "policy_ode":
+                captured["done_prob"] = float(value[1])
             return value
 
         return call
@@ -107,7 +124,7 @@ def main():
         (engine.sam, "predict", "sam_masks"),
         (perception.stereo, "estimate", "stereo"),
         (perception.stereo, "points_from_mask", "keypoints"),
-        (type(perception.inpainter), "inpaint", "lama"),
+        (Inpainter, "inpaint", "lama"),
         (processor_humanego, "render_scene", "render"),
         (policy, "prepare_image", "policy_image"),
         (policy, "build_ict", "ict"),
@@ -118,8 +135,16 @@ def main():
     reference = None
     settings = json.loads(args.settings.read_text()) if args.settings else [{}]
     variants = [(v, s) for s in settings for v in args.variants]
-    original_lama = deepcopy(perception.inpainter.opts)
+    original_lama = deepcopy(processor.config.perception.get("lama", {}))
+    original_erase_arms = processor.config.perception.get("erase_arms", True)
+    original_ode_flags = {"ode_cache": policy.ode_cache, "cuda_graph": policy.cuda_graph}
+    original_dino_kernel_revision = processor.config.perception["segmentation"].get(
+        "dino_cuda_kernel_revision"
+    )
     image_processor = engine.processor.image_processor
+    original_shortest_edge = image_processor.size["shortest_edge"]
+    original_joint_detection = engine.joint_object_detection
+    zeros = np.zeros((480, 640, 3), np.uint8)
     args.output.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
         for obj, attr, name in targets:
@@ -146,42 +171,61 @@ def main():
             names.add(variant)
             setup_start = time.perf_counter()
             engine.dino_precision, engine.sam_precision = precision.split("/")
-            if args.settings:
-                from lerobot_policy_humanego.perception import Inpainter
-
-                processor.config.perception["lama"] = {
-                    **original_lama,
-                    **settings.get("lama", {}),
-                }
-                # Release the previous CUDA session before creating another.
-                if perception.inpainter.executor is not None:
-                    perception.inpainter.executor.shutdown()
-                perception.inpainter = None
+            ode_flags = {name: settings.get(name, default)
+                         for name, default in original_ode_flags.items()}
+            for name, enabled in ode_flags.items():
+                if type(enabled) is not bool:
+                    raise ValueError(f"policy.{name} must be a boolean")
+            if ode_flags["cuda_graph"] and not ode_flags["ode_cache"]:
+                raise ValueError("policy.cuda_graph requires policy.ode_cache")
+            policy.ode_cache = ode_flags["ode_cache"]
+            policy.cuda_graph = ode_flags["cuda_graph"]
+            policy._ode_graph_state = None
+            erase_arms = settings.get("erase_arms", original_erase_arms)
+            if type(erase_arms) is not bool:
+                raise ValueError("perception.erase_arms must be a boolean")
+            processor.config.perception["erase_arms"] = erase_arms
+            if (
+                perception.inpainter is not None
+                and perception.inpainter.executor is not None
+            ):
+                perception.inpainter.executor.shutdown()
+            perception.inpainter = None
+            if erase_arms:
+                processor.config.perception["lama"] = original_lama | settings.get(
+                    "lama", {}
+                )
                 perception.inpainter = Inpainter(processor.config)
-                image_processor.size["shortest_edge"] = settings.get(
-                    "dino_shortest_edge", 800
-                )
-                engine.joint_object_detection = settings.get(
-                    "joint_object_detection", False
-                )
-                engine.set_dino_kernel(settings.get("dino_cuda_kernel_revision"))
-                # Replacing the session also discards its startup warmup/capture.
-                zeros = np.zeros((480, 640, 3), np.uint8)
+                # A new CUDA session needs its own warmup/capture.
                 perception.inpainter.inpaint(
                     zeros, np.ones((480, 640), bool), np.zeros((480, 640), bool)
                 )
-                engine.segment(
-                    zeros,
-                    processor.config.perception["object_prompts"],
-                    processor.config.perception["erase_prompt"],
+            if args.settings:
+                image_processor.size["shortest_edge"] = settings.get(
+                    "dino_shortest_edge", original_shortest_edge
                 )
-                torch.cuda.synchronize()
+                engine.joint_object_detection = settings.get(
+                    "joint_object_detection", original_joint_detection
+                )
+                engine.set_dino_kernel(
+                    settings.get(
+                        "dino_cuda_kernel_revision",
+                        original_dino_kernel_revision,
+                    )
+                )
+            engine.segment(
+                zeros,
+                processor.config.perception["object_prompts"],
+                processor.config.perception["erase_prompt"] if erase_arms else None,
+            )
+            torch.cuda.synchronize()
             setup_s = time.perf_counter() - setup_start
             samples = defaultdict(list)
             runner.reset(full=True)
             try:
                 for index in range(args.requests + 2):
                     stages.clear()
+                    captured.clear()
                     snapshot = ObservationSnapshot(
                         features, time.monotonic(), "pick_cube"
                     )
@@ -207,50 +251,45 @@ def main():
                             samples[name].append(duration)
                 actions = result.canonical_actions.cpu().numpy()
                 masks = {k: v.copy() for k, v in perception.masks.items()}
-                clean = perception.erase_arms(
-                    processor_humanego.observation_from_batch(
-                        runner._batch(snapshot)
-                    ).frame
-                )
+                clean, canvas = captured["clean"], captured["canvas"]
+                done_prob = captured["done_prob"]
                 if reference is None:
-                    reference = (
-                        actions.copy(),
-                        masks,
-                        clean.copy(),
-                        initial_masks,
-                        initial_poses,
-                    )
-                position = np.linalg.norm(actions[:, :3] - reference[0][:, :3], axis=1)
+                    reference = {
+                        "actions": actions.copy(),
+                        "masks": masks,
+                        "clean": clean.copy(),
+                        "initial_masks": initial_masks,
+                        "initial_poses": initial_poses,
+                        "done_prob": done_prob,
+                    }
+                reference_actions = reference["actions"]
+                position = np.linalg.norm(
+                    actions[:, :3] - reference_actions[:, :3], axis=1
+                )
                 comparisons = {
-                    "initial_mask_iou": {
-                        k: float(
-                            np.logical_and(v, reference[3][k]).sum()
-                            / max(1, np.logical_or(v, reference[3][k]).sum())
-                        )
-                        for k, v in initial_masks.items()
-                    },
+                    "initial_mask_iou": mask_iou(
+                        initial_masks, reference["initial_masks"]
+                    ),
                     "object_translation_delta_m": {
-                        k: float(np.linalg.norm(v[:3, 3] - reference[4][k][:3, 3]))
+                        k: float(
+                            np.linalg.norm(v[:3, 3] - reference["initial_poses"][k][:3, 3])
+                        )
                         for k, v in initial_poses.items()
                     },
                     "clean_mae": float(
-                        np.abs(clean.astype(float) - reference[2]).mean()
+                        np.abs(clean.astype(float) - reference["clean"]).mean()
                     ),
-                    "mask_iou": {
-                        k: float(
-                            np.logical_and(v, reference[1][k]).sum()
-                            / max(1, np.logical_or(v, reference[1][k]).sum())
-                        )
-                        for k, v in masks.items()
-                    },
+                    "mask_iou": mask_iou(masks, reference["masks"]),
                     "position_max_m": float(position.max()),
                     "position_mean_m": float(position.mean()),
                     "rotation6d_max_abs": float(
-                        np.abs(actions[:, 3:9] - reference[0][:, 3:9]).max()
+                        np.abs(actions[:, 3:9] - reference_actions[:, 3:9]).max()
                     ),
                     "grasp_max_abs": float(
-                        np.abs(actions[:, 9] - reference[0][:, 9]).max()
+                        np.abs(actions[:, 9] - reference_actions[:, 9]).max()
                     ),
+                    "done_prob": done_prob,
+                    "done_prob_delta": done_prob - reference["done_prob"],
                 }
                 report["variants"][variant] = {
                     "initial_scene_ms": initialization_ms,
@@ -258,17 +297,15 @@ def main():
                     "timings": {k: summary(v) for k, v in samples.items()},
                     "comparison_to_first_variant": comparisons,
                     "valid_points": valid_points,
+                    "erase_arms": erase_arms,
+                    **ode_flags,
                     "settings": settings,
                     "precision": precision,
                 }
-                np.savez(
-                    args.output / (variant.replace("/", "_") + ".npz"),
-                    actions=actions,
-                    **masks,
-                )
-                cv2.imwrite(
-                    str(args.output / f"{variant.replace('/', '_')}_clean.png"), clean
-                )
+                stem = variant.replace("/", "_")
+                np.savez(args.output / f"{stem}.npz", actions=actions, **masks)
+                cv2.imwrite(str(args.output / f"{stem}_clean.png"), clean)
+                cv2.imwrite(str(args.output / f"{stem}_canvas.png"), canvas)
             except (RuntimeError, ValueError) as exc:
                 report["variants"][variant] = {"error": str(exc)}
             print(variant, json.dumps(report["variants"][variant]), flush=True)

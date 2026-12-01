@@ -107,6 +107,10 @@ def load_runner(
             raise RuntimeError(f"Policy file changed during startup: {path}")
 
     noise_hash = hashlib.sha256(policy.fixed_noise.cpu().numpy().tobytes()).hexdigest()
+    ode_options = {
+        "ode_cache": policy.policy.ode_cache,
+        "cuda_graph": policy.policy.cuda_graph,
+    }
     fingerprint = {
         "files": hashes,
         "fixed_noise_sha256": noise_hash,
@@ -114,6 +118,7 @@ def load_runner(
         "extrinsics": config.extrinsics,
         "perception": config.perception,
         "num_inference_steps": config.policy["num_inference_steps"],
+        **ode_options,
         "mode": config.deployment["mode"],
         "action_fps": cfg.execution.action_fps,
         "robot_type": cfg.robot_type,
@@ -132,6 +137,7 @@ def load_runner(
     ).hexdigest()
     if run_dir is not None:
         snapshot = asdict(config)
+        snapshot["policy"].update(ode_options)
         snapshot["source"] = str(config.source)
         snapshot["server"] = asdict(cfg)
         snapshot["artifact_identity"] = identity

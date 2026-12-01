@@ -198,6 +198,7 @@ class HumanEgoPolicy(PreTrainedPolicy):
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse)
+        self.policy._ode_graph_state = None
         self.policy.noise = self.fixed_noise
         self.policy.device = str(self.fixed_noise.device)
         return result

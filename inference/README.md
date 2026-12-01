@@ -1,6 +1,6 @@
 # HumanEgo 远程推理服务端
 
-服务端已实现双目深度、DINO/SAM2 分割、LaMa 去臂、场景更新、训练约定绘图、原策略推理和官方 LeRobot remote 接入。`policy.py` 是唯一策略实现，代码保持不变。网络、归一化、固定噪声、20 步 ODE、sigmoid grasp 与 done 解码均由它完成。
+服务端已实现双目深度、DINO/SAM2 分割、LaMa 去臂、场景更新、训练约定绘图、原策略推理和官方 LeRobot remote 接入。网络、归一化、固定噪声、20 步 ODE、sigmoid grasp 与 done 解码均由 `policy.py` 处理。
 
 使用官方 LeRobot revision `5517a326eeb9b457cfe07d59b9bfdf291799c8d9`。`humanego-policy-server` 直接读取项目配置并构造 `PolicyRunner`，使用官方 `PolicyServer`、`SessionWorker` 和 Zenoh 传输。支持单右手、绝对动作、`anchor_frame` 和 `camera_frame`，使用 50 步普通 chunk、30 Hz。RTC 和语言功能关闭。
 
@@ -45,7 +45,19 @@ humanego-policy-server --config_path cfg/inference/params.yaml
 
 参考坐标系由权重旁的训练 `config.json` 中的 `frame_mode` 决定。`perception.anchor_key` 指定放置区域，其余 `object_prompts` 中的物体可被抓取。对象键按训练约定排序，第一个键用于模型的物体标记、区域注意力，以及 `anchor_frame` 的固定参考。换权重时保留训练中的物体键及 `rendering.object_colors` 中对应的颜色。例如 `serve_bread` 使用 `obj1` 表示面包、`obj2` 表示盘子，因此设置 `anchor_key: obj2`。
 
-DINO、SAM2 和 LaMa 按固定 Hub revision 从缓存加载。缓存完整时可设 `HF_HUB_OFFLINE=1`。
+DINO、SAM2 和启用时的 LaMa 按固定 Hub revision 从缓存加载。缓存完整时可设 `HF_HUB_OFFLINE=1`。
+
+### 去臂 A/B 对比
+
+`perception.erase_arms` 默认是 `true`。设为 `false` 后，服务跳过机械臂的 DINO 检测、SAM2 分割和 LaMa 修复，启动时也跳过 LaMa 加载与预热。初始化与释放后重新定位时仍运行物体检测、分割和双目深度。`events` 模式的稳定阶段跳过所有视觉模型和双目深度计算，直接在原始左目 BGR 图上绘制 2D 虚拟夹爪和物体关键点。诊断记录 `arm_erasure_enabled: false` 和 `inpainting: "disabled"`，`full` 模式还会在 `lama/status.json` 记录 `{"requested": false, "reason": "arm_erasure_disabled"}`。
+
+延迟基准 `tests/inference/benchmark_latency.py` 的 `--settings` 接受 JSON 文件，例如文件内容 `[{"name":"with_arms_erased","erase_arms":true},{"name":"with_arms_visible","erase_arms":false}]`。用 `--variants float16/float16` 固定分割精度，用 `--object-update-mode events` 测量事件模式的稳定阶段。各变体复用同一观测和固定噪声，报告 `done_prob` 及其相对首个变体的差值，并保存 `<variant>_clean.png` 和 `<variant>_canvas.png`。
+
+### 20 步 ODE 加速
+
+`policy.ode_cache` 和 `policy.cuda_graph` 默认都为 `true`。前者在同一请求的 20 步 ODE 中复用视觉和 ICT 上下文、交叉注意力 K/V 及掩码。后者依赖前者，在 CUDA 上捕获并重放整个 ODE。CPU 使用普通缓存路径。两项都设为 `false` 可运行原始 20 步路径用于回归对比。
+
+延迟基准的 `--settings` 可为各变体覆盖这两项，例如 `[{"name":"original","ode_cache":false,"cuda_graph":false},{"name":"cached","ode_cache":true,"cuda_graph":false},{"name":"graph","ode_cache":true,"cuda_graph":true}]`。
 
 ### 抓取辅助
 
@@ -97,7 +109,7 @@ deployment:
 | `input/` | 原始左右 RGB 图、完整实测 `state.npy` |
 | `detections/`、`masks/` | DINO 选框与分数、投影提示框、物体/机械臂/保护 mask |
 | `stereo/` | 实际计算时的视差、米制深度、有效 mask、物体三维点；稳定阶段跳过深度时明确记录 |
-| `lama/`、`clean.png` | 有修复时的有效 mask、512×512 LaMa 输入/输出及最终 clean 图；空 mask 会标记跳过 |
+| `lama/`、`clean.png` | LaMa 状态和最终 clean 图；执行修复时保存有效 mask 及 512×512 LaMa 输入/输出 |
 | `scene.json`、`render_model_canvas.*` | 固定参考、物体与手位姿、抓取关联、渲染画布、投影范围及绘点/裁剪统计 |
 | `model/` | 实际 RGB 图与原始 `[1,3,240,320]` float32 tensor、ICT、bool mask、anchor UV、固定噪声、原策略输出和 done |
 | `output/` | 完整 50 步解码预测、runner 截取后的动作及实际发布动作、阶段耗时 |
@@ -139,9 +151,9 @@ deployment:
 
 实测夹爪闭合时，服务在距离模型 hand 小于 0.20 m 的可抓取物体中选择最近的一个，锁定相对变换。遮挡期间用实测手位姿传播，释放后重新检测和双目定位该物体。定位失败时逐请求重试，超过 `object_ttl_s`（默认 1 秒）明确失败。事件模式将主动跳过检测的静止物体沿用到下次检测，`continuous` 模式逐帧定位并检查丢失超时。
 
-每帧 SAM 只编码一次 RGB 图，再将物体和双臂/夹爪框批量解码一次，按框所属类别分别合并 mask。SAM 保留 1024 输入。稳定阶段的物体框由当前三维关键点投影产生，因此物体保护 mask 仍逐帧分割，不复用过时的像素坐标；抓取时投影随实测 EE 移动。物体选择对应单实例，去臂取所有候选的 mask 并集。LaMa 使用 BGR、512×512、9×9 膨胀两次及训练侧 Gaussian 融合；修复区域保护可见物体。空去臂 mask 跳过修复并记录 `empty_mask`，不会记录为 `inpainted`。
+有可解码框的每帧，SAM 编码一次 RGB 图，再将所有框批量解码一次，按框所属类别分别合并 mask。SAM 保留 1024 输入。启用去臂时，稳定阶段的物体框由当前三维关键点投影产生，因此物体保护 mask 仍逐帧分割，不复用过时的像素坐标；抓取时投影随实测 EE 移动。物体选择对应单实例，去臂取所有候选的 mask 并集。LaMa 使用 BGR、512×512、9×9 膨胀两次及训练侧 Gaussian 融合；修复区域保护可见物体。空去臂 mask 跳过修复并记录 `empty_mask`。
 
-官方启动零输入预热只在首次 reset 之前可用，不创建场景。预热执行真实感知模型和原策略计算；启动 reset 后永久关闭这条探测分支。之后即使任务字符串为 `warmup`，非法零位姿也会正常失败。reset 保留模型资源与固定噪声。
+官方启动零输入预热只在首次 reset 之前可用，不创建场景。预热执行配置启用的感知模型和原策略计算；启动 reset 后永久关闭这条探测分支。之后即使任务字符串为 `warmup`，非法零位姿也会正常失败。reset 保留模型资源与固定噪声。
 
 DINO 与 SAM 默认分别使用 `segmentation.dino_precision: float16`、`sam_precision: float16` 的局部 autocast，原策略和 LaMa 使用 FP32。可设置 `float32` 回退，`bfloat16` 仅用于显式实验。
 

@@ -54,6 +54,73 @@ class ScaffoldTests(unittest.TestCase):
         )
         self.assertEqual(config.policy["num_inference_steps"], 20)
 
+    def test_erase_arms_defaults_to_true_and_requires_boolean(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.make_complete_config(directory).source
+            params = yaml.safe_load(path.read_text())
+            perception = params["perception"]
+            del perception["erase_arms"]
+            path.write_text(yaml.safe_dump(params))
+            self.assertIs(load_config(path).perception["erase_arms"], True)
+
+            del perception["erase_prompt"]
+            del perception["lama"]
+            perception["erase_arms"] = False
+            path.write_text(yaml.safe_dump(params))
+            self.assertIs(load_config(path).perception["erase_arms"], False)
+
+            for invalid in (1, "false"):
+                with self.subTest(erase_arms=invalid):
+                    perception["erase_arms"] = invalid
+                    path.write_text(yaml.safe_dump(params))
+                    with self.assertRaisesRegex(
+                        ValueError, r"^perception\.erase_arms must be a boolean$"
+                    ):
+                        load_config(path)
+
+    def test_ode_config_defaults_and_valid_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.make_complete_config(directory).source
+            params = yaml.safe_load(path.read_text())
+            policy = params["policy"]
+            for name in ("ode_cache", "cuda_graph"):
+                policy.pop(name, None)
+            path.write_text(yaml.safe_dump(params))
+            loaded = load_config(path).policy
+            self.assertIs(loaded["ode_cache"], True)
+            self.assertIs(loaded["cuda_graph"], True)
+
+            for cached, graph in ((False, False), (True, False), (True, True)):
+                with self.subTest(ode_cache=cached, cuda_graph=graph):
+                    policy.update(ode_cache=cached, cuda_graph=graph)
+                    path.write_text(yaml.safe_dump(params))
+                    loaded = load_config(path).policy
+                    self.assertIs(loaded["ode_cache"], cached)
+                    self.assertIs(loaded["cuda_graph"], graph)
+
+    def test_ode_config_rejects_invalid_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.make_complete_config(directory).source
+            params = yaml.safe_load(path.read_text())
+            policy = params["policy"]
+            for name in ("ode_cache", "cuda_graph"):
+                for invalid in (1, "false", None):
+                    with self.subTest(name=name, value=invalid):
+                        policy.update(ode_cache=True, cuda_graph=True)
+                        policy[name] = invalid
+                        path.write_text(yaml.safe_dump(params))
+                        with self.assertRaisesRegex(
+                            ValueError, rf"^policy\.{name} must be a boolean$"
+                        ):
+                            load_config(path)
+
+            policy.update(ode_cache=False, cuda_graph=True)
+            path.write_text(yaml.safe_dump(params))
+            with self.assertRaisesRegex(
+                ValueError, r"^policy\.cuda_graph requires policy\.ode_cache$"
+            ):
+                load_config(path)
+
     def test_templates_report_missing_calibration(self):
         config = load_config(PARAMS)
         raw = yaml.safe_load(

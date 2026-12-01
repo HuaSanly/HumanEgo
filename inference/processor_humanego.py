@@ -191,14 +191,16 @@ class HumanEgoPerceptionStep(ProcessorStep):
             logger.debug("warmup_probe: startup only, no client observation")
             # Startup-only probe creates no reference, objects or actionable scene.
             zeros = np.zeros((480, 640, 3), np.uint8)
+            erase_arms = processor.config.perception.get("erase_arms", True)
             processor.perception.segmentation.segment(
                 zeros,
                 processor.config.perception["object_prompts"],
-                processor.config.perception["erase_prompt"],
+                processor.config.perception["erase_prompt"] if erase_arms else None,
             )
-            processor.perception.inpainter.inpaint(
-                zeros, np.ones((480, 640), bool), np.zeros((480, 640), bool)
-            )
+            if erase_arms and processor.perception.inpainter is not None:
+                processor.perception.inpainter.inpaint(
+                    zeros, np.ones((480, 640), bool), np.zeros((480, 640), bool)
+                )
             transition["observation"] = {"observation.humanego.startup_probe": True}
         else:
             observation = observation_from_batch(batch)

@@ -128,6 +128,12 @@ def load_config(path: str | Path) -> InferenceConfig:
         raise ValueError(
             f"{source}: policy.num_inference_steps must be a positive integer"
         )
+    for name in ("ode_cache", "cuda_graph"):
+        policy.setdefault(name, True)
+        if type(policy[name]) is not bool:
+            raise ValueError(f"policy.{name} must be a boolean")
+    if policy["cuda_graph"] and not policy["ode_cache"]:
+        raise ValueError("policy.cuda_graph requires policy.ode_cache")
     if camera.get("image_size_hw") != [480, 640]:
         raise ValueError(f"{source}: camera.image_size_hw must be [480, 640]")
 
@@ -145,6 +151,9 @@ def load_config(path: str | Path) -> InferenceConfig:
             raise ValueError(f"intrinsics.{side} must be a mapping with K")
 
     perception = dict(values["perception"])
+    erase_arms = perception.setdefault("erase_arms", True)
+    if type(erase_arms) is not bool:
+        raise ValueError("perception.erase_arms must be a boolean")
     prompts = perception.get("object_prompts")
     reserved_names = {"arms", "hand", "self", "name", "file", "allow_pickle"}
     if not isinstance(prompts, dict) or not prompts or any(

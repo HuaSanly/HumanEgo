@@ -24,13 +24,18 @@ bash setup.sh inference
 
 ## 配置与启动
 
-参数集中在 `cfg/inference/params.yaml`，其中文件路径统一相对于这个 YAML 解析。内参是**实际传输的 640×480 校正图**的内参；禁止填入未缩放的原始相机内参。
+共享推理参数保存在 `cfg/inference/params.yaml`，其中的路径相对于该文件解析。内参必须对应**实际传输的 640×480 校正图**。
 
 | 文件 | 内容 |
 | --- | --- |
-| `params.yaml` | checkpoint、感知模型 revision、深度范围、场景超时、绘图与部署设置 |
+| `cfg/inference/params.yaml` | 默认任务、感知模型 revision、深度范围、场景超时、绘图与部署设置 |
+| `cfg/tasks/<task>.yaml` | 任务的 checkpoint、放置区域与物体提示词 |
 | `intrinsics.yaml` | 左右校正内参、`image_size_hw: [480,640]`、`rectified: true` |
 | `extrinsics.yaml` | 米制 `T_left_from_right`、`T_EE_from_hand` |
+
+`params.yaml` 中的 `task: pick_cube` 选择默认任务。`tasks_dir: ../tasks` 相对于 `params.yaml`，省略时也默认使用 `../tasks`。任务名对应文件名，例如 `serve_bread` 对应 `cfg/tasks/serve_bread.yaml`。任务文件必须包含 `ckpt`、`anchor_key` 和 `object_prompts`。任务文件可覆盖 `noise_seed`、`noise_path`，或合并 `object_colors`、`grasp_assist`。其中的 `ckpt` 和 `noise_path` 相对于任务文件解析。
+
+配置了任务时，任务中的字段优先于同名的内联配置。旧版配置可继续在 `policy` 和 `perception` 中定义任务参数。
 
 `T_left_from_right` 将右目 optical 点变换到左目。首版要求旋转为单位矩阵、右目原点位于左目正 X 轴、两目内参相同且无 skew；投影矩阵与米制深度直接从 K 和此变换构建，不另存一份基线。`T_EE_from_hand` 将模型 hand 坐标变到实际 EE 坐标，组合为 `T_cam_from_hand = T_cam_from_EE @ T_EE_from_hand`。启动时检查 SE(3)、单位、基线方向及缺失字段。实际图像是否完成正确校正，需要相机标定环节保证。
 
@@ -41,9 +46,16 @@ python -m inference.config --config_path cfg/inference/params.yaml --validate-ru
 humanego-policy-server --config_path cfg/inference/params.yaml
 ```
 
-服务直接加载 `policy.ckpt` 及同目录的 `config.json` 和 `dataset_stats.json`。`policy.noise_seed` 默认是 `0`，用于生成每次启动和 reset 后都复用的固定噪声。需要使用以前保存的噪声时，在 `policy.noise_path` 指定对应的 `.npy`。修改配置后重启服务。
+两个命令均可用 `--task <name>` 选择本次运行的任务。以下命令选择 `serve_bread`，并沿用 `params.yaml` 的 `deployment.name`。
 
-参考坐标系由权重旁的训练 `config.json` 中的 `frame_mode` 决定。`perception.anchor_key` 指定放置区域，其余 `object_prompts` 中的物体可被抓取。对象键按训练约定排序，第一个键用于模型的物体标记、区域注意力，以及 `anchor_frame` 的固定参考。换权重时保留训练中的物体键及 `rendering.object_colors` 中对应的颜色。例如 `serve_bread` 使用 `obj1` 表示面包、`obj2` 表示盘子，因此设置 `anchor_key: obj2`。
+```bash
+python -m inference.config --config_path cfg/inference/params.yaml --task serve_bread --validate-runtime
+humanego-policy-server --config_path cfg/inference/params.yaml --task serve_bread
+```
+
+服务加载所选 checkpoint 及同目录的 `config.json` 和 `dataset_stats.json`。`noise_seed` 默认是 `0`，用于生成每次启动和 reset 后都复用的固定噪声。需要使用以前保存的噪声时，通过 `noise_path` 指定对应的 `.npy`。修改配置后重启服务。
+
+参考坐标系由权重旁的训练 `config.json` 中的 `frame_mode` 决定。`anchor_key` 指定放置区域，其余 `object_prompts` 中的物体可被抓取。对象键按训练约定排序，第一个键用于模型的物体标记、区域注意力，以及 `anchor_frame` 的固定参考。换权重时保留训练中的物体键及 `rendering.object_colors` 中对应的颜色。例如 `serve_bread` 使用 `obj1` 表示面包、`obj2` 表示盘子，因此设置 `anchor_key: obj2`。
 
 DINO、SAM2 和启用时的 LaMa 按固定 Hub revision 从缓存加载。缓存完整时可设 `HF_HUB_OFFLINE=1`。
 
@@ -75,7 +87,7 @@ DINO、SAM2 和启用时的 LaMa 按固定 Hub revision 从缓存加载。缓存
 
 ## 实时运行日志
 
-在 `cfg/inference/params.yaml` 中设置 `deployment.log_level`。服务启动时在 `deployment.log_dir` 下建立独立的 `run_*` 目录，默认位于 `runs/inference/`。`server.log` 从启动开始记录文本日志。预热前写入一份 `config.json`，包含解析后的配置和标定、权重及配套文件的路径和 SHA-256、固定噪声摘要，以及远程服务使用的模型标识。
+在 `cfg/inference/params.yaml` 中设置 `deployment.log_level`。服务启动时在 `deployment.log_dir` 下建立独立的 `run_*` 目录，默认位于 `runs/inference/`。`server.log` 从启动开始记录文本日志。预热前写入一份 `config.json`，包含所选任务及其 YAML 路径、解析后的配置和标定、权重及配套文件的路径和 SHA-256、固定噪声摘要，以及远程服务使用的模型标识。
 
 同一 `request` / `session` / `generation` 关联以下事件：
 

@@ -40,6 +40,7 @@ def mask_iou(masks, reference):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config_path", type=Path, required=True)
+    parser.add_argument("--task", type=str, default=None)
     parser.add_argument("--observation", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
@@ -58,7 +59,7 @@ def main():
         default=["float32/float32", "float16/float16", "bfloat16/bfloat16"],
     )
     args = parser.parse_args()
-    config = load_config(args.config_path)
+    config = load_config(args.config_path, task=args.task)
     start = time.perf_counter()
     runner, _ = load_runner(config, server_config(config))
     torch.cuda.synchronize()

@@ -126,6 +126,8 @@ def load_runner(
         "features": [asdict(feature) for feature in cfg.features],
         "action_feature": asdict(cfg.action_feature),
     }
+    if config.task is not None:
+        fingerprint["task"] = config.task
     smoothing = config.deployment.get("trajectory_smoothing", {})
     if smoothing.get("enabled", False):
         fingerprint["trajectory_smoothing"] = smoothing
@@ -139,6 +141,9 @@ def load_runner(
         snapshot = asdict(config)
         snapshot["policy"].update(ode_options)
         snapshot["source"] = str(config.source)
+        snapshot["task_source"] = (
+            None if config.task_source is None else str(config.task_source)
+        )
         snapshot["server"] = asdict(cfg)
         snapshot["artifact_identity"] = identity
         snapshot["fixed_noise_sha256"] = noise_hash
@@ -196,9 +201,10 @@ def serve(config: InferenceConfig) -> None:
         file_level=cfg.log_level,
     )
     logger.info(
-        "正在加载策略权重 | deployment=%s config=%s checkpoint=%s device=%s",
+        "正在加载策略权重 | deployment=%s config=%s task=%s checkpoint=%s device=%s",
         cfg.deployment,
         config.source,
+        getattr(config, "task", None),
         cfg.model.repo_or_path,
         cfg.model.device,
     )
@@ -253,9 +259,10 @@ def serve(config: InferenceConfig) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config_path", type=Path, required=True)
+    parser.add_argument("--task", type=str, default=None)
     args = parser.parse_args()
     try:
-        serve(load_config(args.config_path))
+        serve(load_config(args.config_path, task=args.task))
     except KeyboardInterrupt:
         print("收到 Ctrl+C，推理程序已退出", file=sys.stderr)
 

@@ -24,6 +24,8 @@ class InferenceConfig:
     deployment: dict[str, Any]
     intrinsics: dict[str, Any]
     extrinsics: dict[str, Any]
+    task: str | None = None
+    task_source: Path | None = None
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -39,6 +41,32 @@ def _resolve_path(value: str, source: Path) -> Path:
         raise ValueError(f"{source}: expected a nonempty file path, got {value!r}")
     path = Path(value).expanduser()
     return (path if path.is_absolute() else source.parent / path).resolve()
+
+
+def _read_task(path: Path, name: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Task config not found: {path}")
+    task = _read_yaml(path)
+    required = {"ckpt", "anchor_key", "object_prompts"}
+    optional = {
+        "name", "description", "object_colors", "grasp_assist", "noise_seed", "noise_path"
+    }
+    missing = required - task.keys()
+    if missing:
+        raise ValueError(
+            f"{path}: missing required task keys: {', '.join(sorted(missing))}"
+        )
+    unknown = task.keys() - required - optional
+    if unknown:
+        raise ValueError(
+            f"{path}: unknown task keys: {', '.join(sorted(map(str, unknown)))}"
+        )
+    if "name" in task and task["name"] != name:
+        raise ValueError(f"{path}: task name {task['name']!r} must match {name!r}")
+    for key in ("object_prompts", "object_colors", "grasp_assist"):
+        if key in task and not isinstance(task[key], dict):
+            raise ValueError(f"{path}: {key} must be a mapping")
+    return task
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -102,8 +130,8 @@ def _grasp_assist_settings(settings: Any, prompts: dict[str, str]) -> dict[str, 
     return settings
 
 
-def load_config(path: str | Path) -> InferenceConfig:
-    """Load params and calibration templates; paths are relative to params.yaml.
+def load_config(path: str | Path, *, task: str | None = None) -> InferenceConfig:
+    """Load params and an optional task, resolving paths from the defining YAML.
 
     Null calibration values are allowed for inspection. Call
     validate_runtime_config before constructing any inference models.
@@ -117,12 +145,57 @@ def load_config(path: str | Path) -> InferenceConfig:
 
     policy = dict(values["policy"])
     camera = dict(values["camera"])
-    policy["ckpt"] = str(_resolve_path(policy.get("ckpt"), source))
+    perception = dict(values["perception"])
+    deployment = dict(values["deployment"])
+    ckpt_source = source
+    noise_path_source = source
+    task_name = task if task is not None else values.get("task")
+    task_source = None
+    if task_name is not None:
+        if not isinstance(task_name, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]+", task_name
+        ):
+            raise ValueError(
+                f"{source}: invalid task name {task_name!r}. "
+                "Use letters, digits, '_' or '-'."
+            )
+        tasks_dir = _resolve_path(values.get("tasks_dir", "../tasks"), source)
+        task_source = (tasks_dir / f"{task_name}.yaml").resolve()
+        task_cfg = _read_task(task_source, task_name)
+
+        policy["ckpt"] = task_cfg["ckpt"]
+        ckpt_source = task_source
+        perception["anchor_key"] = task_cfg["anchor_key"]
+        perception["object_prompts"] = dict(task_cfg["object_prompts"])
+        if "noise_seed" in task_cfg:
+            policy["noise_seed"] = task_cfg["noise_seed"]
+        if "noise_path" in task_cfg:
+            policy["noise_path"] = task_cfg["noise_path"]
+            noise_path_source = task_source
+        if "object_colors" in task_cfg:
+            rendering = perception.get("rendering", {})
+            if not isinstance(rendering, dict):
+                raise ValueError("perception.rendering must be a mapping")
+            base_colors = rendering.get("object_colors", {})
+            if not isinstance(base_colors, dict):
+                raise ValueError("perception.rendering.object_colors must be a mapping")
+            perception["rendering"] = rendering | {
+                "object_colors": base_colors | task_cfg["object_colors"]
+            }
+        if "grasp_assist" in task_cfg:
+            grasp_assist = deployment.get("grasp_assist", {})
+            if not isinstance(grasp_assist, dict):
+                raise ValueError("deployment.grasp_assist must be a mapping")
+            deployment["grasp_assist"] = grasp_assist | task_cfg["grasp_assist"]
+
+    policy["ckpt"] = str(_resolve_path(policy.get("ckpt"), ckpt_source))
     policy.setdefault("noise_seed", 0)
     if type(policy["noise_seed"]) is not int or not 0 <= policy["noise_seed"] < 2**64:
         raise ValueError("policy.noise_seed must be an integer in [0, 2**64)")
     if policy.get("noise_path") is not None:
-        policy["noise_path"] = str(_resolve_path(policy["noise_path"], source))
+        policy["noise_path"] = str(
+            _resolve_path(policy["noise_path"], noise_path_source)
+        )
     steps = policy.get("num_inference_steps")
     if type(steps) is not int or steps <= 0:
         raise ValueError(
@@ -150,7 +223,6 @@ def load_config(path: str | Path) -> InferenceConfig:
         if not isinstance(intrinsics.get(side), dict):
             raise ValueError(f"intrinsics.{side} must be a mapping with K")
 
-    perception = dict(values["perception"])
     erase_arms = perception.setdefault("erase_arms", True)
     if type(erase_arms) is not bool:
         raise ValueError("perception.erase_arms must be a boolean")
@@ -205,7 +277,6 @@ def load_config(path: str | Path) -> InferenceConfig:
             if type(perception.get(group, {}).get(key, False)) is not bool:
                 raise ValueError(f"{group}.{key} must be a boolean")
 
-    deployment = dict(values["deployment"])
     deployment["log_dir"] = str(
         _resolve_path(deployment.get("log_dir", "runs/inference"), source)
     )
@@ -242,6 +313,8 @@ def load_config(path: str | Path) -> InferenceConfig:
         deployment=deployment,
         intrinsics=intrinsics,
         extrinsics=_read_yaml(Path(camera["extrinsics_path"])),
+        task=task_name,
+        task_source=task_source,
     )
 
 
@@ -333,12 +406,16 @@ def policy_files(config: InferenceConfig) -> dict[str, Path]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config_path", required=True, type=Path)
+    parser.add_argument("--task", type=str, default=None)
     parser.add_argument("--validate-runtime", action="store_true")
     args = parser.parse_args()
-    config = load_config(args.config_path)
+    config = load_config(args.config_path, task=args.task)
     if args.validate_runtime:
         validate_runtime_config(config)
     print(f"Configuration loaded: {config.source}")
+    if config.task is not None:
+        print(f"Task: {config.task}")
+        print(f"Task config: {config.task_source}")
     print(f"Checkpoint: {config.policy['ckpt']}")
     print("Stereo images: RGB uint8, each 640x480")
 

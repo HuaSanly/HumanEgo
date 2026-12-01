@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 import cv2
@@ -31,6 +35,7 @@ from lerobot_policy_humanego.processor_humanego import (
 
 ROOT = Path(__file__).resolve().parents[2]
 PARAMS = ROOT / "cfg" / "inference" / "params.yaml"
+TASKS = ROOT / "cfg" / "tasks"
 
 
 class ScaffoldTests(unittest.TestCase):
@@ -42,9 +47,16 @@ class ScaffoldTests(unittest.TestCase):
                 config = load_config(PARAMS)
             finally:
                 os.chdir(previous)
+        self.assertEqual(config.task, "pick_cube")
+        self.assertEqual(config.task_source, TASKS / "pick_cube.yaml")
         self.assertEqual(
             Path(config.policy["ckpt"]),
             ROOT / "runs/pick_cube/HumanEgo_anchor/latest.pt",
+        )
+        self.assertEqual(config.perception["anchor_key"], "obj1")
+        self.assertEqual(
+            config.perception["object_prompts"],
+            {"obj1": "a blue plastic container .", "obj2": "a red block ."},
         )
         self.assertEqual(
             Path(config.camera["intrinsics_path"]), PARAMS.parent / "intrinsics.yaml"
@@ -53,6 +65,173 @@ class ScaffoldTests(unittest.TestCase):
             Path(config.camera["extrinsics_path"]), PARAMS.parent / "extrinsics.yaml"
         )
         self.assertEqual(config.policy["num_inference_steps"], 20)
+
+    def test_task_override_selects_serve_bread(self):
+        config = load_config(PARAMS, task="serve_bread")
+        self.assertEqual(config.task, "serve_bread")
+        self.assertEqual(config.task_source, TASKS / "serve_bread.yaml")
+        self.assertEqual(
+            Path(config.policy["ckpt"]), ROOT / "runs/serve_bread/humanego_off/latest.pt"
+        )
+        self.assertEqual(config.perception["anchor_key"], "obj2")
+        self.assertEqual(
+            config.perception["object_prompts"],
+            {"obj1": "piece of bread .", "obj2": "a blue plate ."},
+        )
+        self.assertEqual(config.deployment["name"], "humanego-pick-cube-anchor")
+
+    def test_task_settings_merge_and_resolve_noise_from_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = self.make_complete_config(directory)
+            task = yaml.safe_load(base.task_source.read_text())
+            task.update(
+                name="pick_cube",
+                description="Pick the cube.",
+                object_colors={"obj2": [1, 2, 3]},
+                grasp_assist={"enabled": True, "target_object_key": "obj2"},
+                noise_seed=42,
+                noise_path="noise.npy",
+            )
+            base.task_source.write_text(yaml.safe_dump(task))
+            config = load_config(base.source)
+            self.assertEqual(config.policy["noise_seed"], 42)
+            self.assertEqual(
+                config.policy["noise_path"], str(base.task_source.parent / "noise.npy")
+            )
+            expected_rendering = base.perception["rendering"] | {
+                "object_colors": {"obj1": [255, 255, 0], "obj2": [1, 2, 3]}
+            }
+            self.assertEqual(config.perception["rendering"], expected_rendering)
+            self.assertEqual(
+                config.deployment["grasp_assist"],
+                base.deployment["grasp_assist"] | {
+                    "enabled": True, "target_object_key": "obj2"
+                },
+            )
+
+    def test_invalid_task_name_and_missing_task_file(self):
+        for name in ("../escape", "a/b", "", 7):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "invalid task name"):
+                    load_config(PARAMS, task=name)
+        with self.assertRaisesRegex(
+            FileNotFoundError, r"Task config not found: .*missing\.yaml"
+        ):
+            load_config(PARAMS, task="missing")
+
+    def test_invalid_task_definition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.make_complete_config(directory)
+            path = config.task_source
+            valid = yaml.safe_load(path.read_text())
+            for values, message in (
+                (
+                    {"ckpt": valid["ckpt"]},
+                    "missing required task keys: anchor_key, object_prompts",
+                ),
+                (valid | {"typo": 1}, "unknown task keys: typo"),
+                (
+                    valid | {"name": "serve_bread"},
+                    "task name 'serve_bread' must match 'pick_cube'",
+                ),
+                (valid | {"object_prompts": []}, "object_prompts must be a mapping"),
+                (valid | {"object_colors": []}, "object_colors must be a mapping"),
+                (valid | {"grasp_assist": []}, "grasp_assist must be a mapping"),
+            ):
+                with self.subTest(message=message):
+                    path.write_text(yaml.safe_dump(values))
+                    with self.assertRaisesRegex(ValueError, message):
+                        load_config(config.source)
+
+    def test_inline_params_remain_supported_and_task_overrides_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.make_complete_config(directory).source
+            task_config = load_config(path)
+            params = yaml.safe_load(path.read_text())
+            params["policy"]["ckpt"] = "inline/latest.pt"
+            params["perception"].update(
+                anchor_key="custom", object_prompts={"custom": "a box ."}
+            )
+            path.write_text(yaml.safe_dump(params))
+            config = load_config(path)
+            self.assertEqual(config, task_config)
+
+            del params["task"]
+            path.write_text(yaml.safe_dump(params))
+            config = load_config(path)
+            self.assertIsNone(config.task)
+            self.assertIsNone(config.task_source)
+            self.assertEqual(config.policy["ckpt"], str(path.parent / "inline/latest.pt"))
+            self.assertEqual(config.perception["anchor_key"], "custom")
+            self.assertEqual(config.perception["object_prompts"], {"custom": "a box ."})
+
+    def test_runner_snapshot_serializes_task_path_and_fingerprints_task_name(self):
+        from lerobot_policy_humanego import server
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.make_complete_config(directory)
+            config.policy["device"] = "cpu"
+            policy = Mock()
+            policy.policy.ode_cache = True
+            policy.policy.cuda_graph = False
+            policy.fixed_noise.cpu.return_value.numpy.return_value = np.zeros(1)
+            cfg = server.server_config(config)
+            run_dir = Path(directory)
+            with (
+                patch.object(server, "HumanEgoPolicy", return_value=policy),
+                patch.object(
+                    server, "make_humanego_pre_post_processors", return_value=(None, None)
+                ),
+                patch.object(server, "PolicyRunner"),
+            ):
+                _, identity = server.load_runner(config, cfg, run_dir=run_dir)
+                snapshot = json.loads((run_dir / "config.json").read_text())
+                self.assertEqual(snapshot["task"], "pick_cube")
+                self.assertEqual(snapshot["task_source"], str(config.task_source))
+                self.assertEqual(snapshot["artifact_identity"], identity)
+                inline = replace(config, task=None, task_source=None)
+                _, inline_identity = server.load_runner(inline, cfg, run_dir=run_dir)
+                self.assertNotEqual(identity, inline_identity)
+                snapshot = json.loads((run_dir / "config.json").read_text())
+                self.assertIsNone(snapshot["task_source"])
+
+    def test_recording_fixture_embeds_selected_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = folder / "recording.json"
+            camera = {"resolution": [640, 480], "k": np.eye(3).tolist()}
+            right = np.eye(4)
+            right[0, 3] = 0.06
+            source.write_text(json.dumps({
+                "source": "recording.mp4",
+                "cameras": {
+                    "left": camera | {"c2d": np.eye(4).tolist()},
+                    "right": camera | {"c2d": right.tolist()},
+                },
+            }))
+            script = Path(__file__).with_name("make_recording_fixture.py")
+            capture = Mock()
+            capture.read.return_value = (True, np.zeros((480, 1280, 3), np.uint8))
+            with (
+                patch.object(cv2, "VideoCapture", return_value=capture),
+                patch.object(sys, "argv", [
+                    str(script), "--source", str(source), "--params", str(PARAMS),
+                    "--output", str(folder), "--task", "serve_bread",
+                ]),
+            ):
+                runpy.run_path(str(script), run_name="__main__")
+            selected = load_config(PARAMS, task="serve_bread")
+            path = folder / "params.yaml"
+            params = yaml.safe_load(path.read_text())
+            self.assertNotIn("task", params)
+            self.assertNotIn("tasks_dir", params)
+            recording = load_config(path)
+            self.assertEqual(recording.policy["ckpt"], selected.policy["ckpt"])
+            self.assertEqual(recording.perception["anchor_key"], "obj2")
+            self.assertEqual(
+                recording.perception["object_prompts"],
+                selected.perception["object_prompts"],
+            )
 
     def test_erase_arms_defaults_to_true_and_requires_boolean(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -169,11 +348,17 @@ class ScaffoldTests(unittest.TestCase):
         directory = Path(directory)
         for source in PARAMS.parent.glob("*.yaml"):
             shutil.copyfile(source, directory / source.name)
+        tasks_dir = directory / "tasks"
+        shutil.copytree(TASKS, tasks_dir)
         params_path = directory / "params.yaml"
         params = yaml.safe_load(params_path.read_text())
-        params["policy"]["ckpt"] = "model/latest.pt"
+        params["tasks_dir"] = "tasks"
         params["deployment"]["diagnostic_dir"] = "diagnostics"
         params_path.write_text(yaml.safe_dump(params))
+        task_path = tasks_dir / "pick_cube.yaml"
+        task = yaml.safe_load(task_path.read_text())
+        task["ckpt"] = "../model/latest.pt"
+        task_path.write_text(yaml.safe_dump(task))
         model = directory / "model"
         model.mkdir()
         # Only exercise file readiness; these are not loadable model artifacts.
@@ -285,7 +470,6 @@ for name in ('torch', 'transformers', 'onnxruntime', 'pyrealsense2', 'lerobot'):
 
     def test_input_validation_and_reset_preserve_perception_owner(self):
         config = load_config(PARAMS)
-        from unittest.mock import Mock
 
         perception = Mock(spec=Perception)
         processor = HumanEgoProcessor(config, perception)

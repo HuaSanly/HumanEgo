@@ -1,6 +1,8 @@
+task: pick_cube
+tasks_dir: ../tasks
+
 # Paths are relative to this file; BRX calibration remains explicitly unmeasured.
 policy:
-  ckpt: ../../runs/pick_cube/HumanEgo_anchor/latest.pt
   num_inference_steps: 20
   ode_cache: true
   cuda_graph: true
@@ -22,10 +24,6 @@ perception:
     - 0.15
     - 2.5
     lr_threshold_px: 1.0
-  anchor_key: obj1
-  object_prompts:
-    obj1: a blue plastic container .
-    obj2: a red block .
   # false skips arm DINO/SAM2/LaMa and startup LaMa loading.
   # Object localization and 2D gripper/object rendering remain available.
   erase_arms: true

@@ -226,6 +226,7 @@ def grasp_assist_settings():
 @pytest.fixture
 def grasp_assist_params(tmp_path):
     params = yaml.safe_load(PARAMS.read_text(encoding="utf-8"))
+    params["tasks_dir"] = str((PARAMS.parent / "../tasks").resolve())
     for name in ("intrinsics_path", "extrinsics_path"):
         params["camera"][name] = str(PARAMS.parent / params["camera"][name])
     return tmp_path / "params.yaml", params
@@ -304,7 +305,9 @@ def test_grasp_assist_ramps_and_holds_with_bounded_correction(grasp_assist_setti
     poses = np.tile(np.eye(4), (10, 1, 1))
     poses[:, 0, 3] = np.arange(10) * 0.01
     angles = np.arange(10) * 10.0
-    poses[:, :3, :3] = Rotation.from_euler("z", angles, degrees=True).as_matrix()
+    poses[:, :3, :3] = Rotation.from_euler(
+        "z", angles[:, None], degrees=True
+    ).as_matrix()
     original = poses.copy()
     grasp = np.array([0.0, 0.0, 0.64, 0.64, 0.65, 0.9, 0.9, 0.9, 0.9, 0.9])
 
@@ -324,7 +327,7 @@ def test_grasp_assist_ramps_and_holds_with_bounded_correction(grasp_assist_setti
     np.testing.assert_allclose(assisted[:, :3, 3], expected_pos)
     angles[5] = angles[4]
     angles[6:8] -= 10 * release_weights
-    expected_rot = Rotation.from_euler("z", angles, degrees=True).as_matrix()
+    expected_rot = Rotation.from_euler("z", angles[:, None], degrees=True).as_matrix()
     np.testing.assert_allclose(assisted[:, :3, :3], expected_rot, atol=1e-12)
     np.testing.assert_array_equal(assisted[[0, 1, 8, 9]], poses[[0, 1, 8, 9]])
     np.testing.assert_array_equal(poses, original)

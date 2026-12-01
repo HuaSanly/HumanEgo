@@ -19,6 +19,105 @@ from .runtime_logging import record_done_probability, request_tag
 logger = logging.getLogger(__name__)
 
 
+def _smoothstep(u):
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
+    """Guide the first predicted closure toward an object in the camera frame."""
+    if not (
+        settings.get("enabled", False) is True
+        and scene.gripper <= 0.5
+        and scene.latched_object is None
+        and scene.objects
+    ):
+        return poses, None
+    close_steps = np.flatnonzero(
+        np.asarray(grasp).reshape(-1) >= settings["grasp_threshold"]
+    )
+    if not close_steps.size or close_steps[0] >= len(poses):
+        return poses, None
+    close_idx = int(close_steps[0])
+    close_pose = poses[close_idx]
+    close_pos = np.asarray(close_pose[:3, 3], dtype=np.float64)
+
+    target_key = settings["target_object_key"]
+    if target_key is None:
+        target_key = min(
+            scene.objects,
+            key=lambda key: np.linalg.norm(
+                scene.objects[key].T_in_cam[:3, 3] - close_pos
+            ),
+        )
+    obj = scene.objects.get(target_key)
+    if obj is None:
+        return poses, None
+
+    target_hand_pos = np.asarray(obj.T_in_cam[:3, 3], dtype=np.float64) + np.asarray(
+        settings["target_offset_cam_m"], dtype=np.float64
+    )
+    T_align = np.asarray(T_align, dtype=np.float64)
+    target_hand = close_pose @ T_align
+    target_hand[:3, 3] = target_hand_pos
+    target_ee_pos = (target_hand @ np.linalg.inv(T_align))[:3, 3]
+    delta = target_ee_pos - close_pos
+    dist_m = float(np.linalg.norm(delta))
+    if not np.isfinite(dist_m) or dist_m > settings["trigger_distance_m"]:
+        return poses, None
+    correction = settings["position_gain"] * delta
+    corr_norm = float(np.linalg.norm(correction))
+    max_correction = settings["max_correction_m"]
+    if corr_norm > max_correction:
+        correction *= max_correction / corr_norm
+
+    # The 6D decoder can produce a degenerate basis for a malformed prediction.
+    rotations = poses[:, :3, :3]
+    if (
+        not np.isfinite(rotations).all()
+        or not np.allclose(rotations.swapaxes(1, 2) @ rotations, np.eye(3), atol=1e-4)
+        or not np.allclose(np.linalg.det(rotations), 1.0, atol=1e-4)
+    ):
+        return poses, None
+
+    assisted = poses.copy()
+    ramp_start = max(0, close_idx - settings["approach_ramp_steps"])
+    if ramp_start < close_idx:
+        span = close_idx - ramp_start
+        weights = _smoothstep(np.arange(span) / span)
+        assisted[ramp_start:close_idx, :3, 3] += weights[:, None] * correction
+
+    hold_steps = settings["hold_steps"]
+    hold_end = min(len(poses), close_idx + max(1, hold_steps))
+    assisted[close_idx:hold_end, :3, 3] = close_pos + correction
+    if hold_steps:
+        assisted[close_idx:hold_end, :3, :3] = close_pose[:3, :3]
+
+    release_steps = settings["release_ramp_steps"]
+    release_count = min(release_steps, len(poses) - hold_end)
+    if release_count:
+        last_hold = hold_end - 1
+        release = slice(hold_end, hold_end + release_count)
+        progress = np.array(
+            [offset / (release_steps + 1) for offset in range(1, release_count + 1)]
+        )
+        weights = (1.0 - _smoothstep(progress))[:, None]
+        pos_residual = assisted[last_hold, :3, 3] - poses[last_hold, :3, 3]
+        assisted[release, :3, 3] += weights * pos_residual
+        if hold_steps:
+            rot_residual = rotations[last_hold].T @ assisted[last_hold, :3, :3]
+            rotvec = Rotation.from_matrix(rot_residual).as_rotvec()
+            assisted[release, :3, :3] = rotations[release] @ Rotation.from_rotvec(
+                weights * rotvec
+            ).as_matrix()
+
+    return assisted, {
+        "target_object_key": target_key,
+        "close_idx": close_idx,
+        "dist_m": dist_m,
+        "correction_cam_m": correction.tolist(),
+    }
+
+
 def _smooth_ee_poses(poses, measured_ee, *, alpha_pos, alpha_rot):
     """Apply position EMA and rotation Slerp from the measured EE pose."""
     smoothed = poses.copy()
@@ -91,6 +190,7 @@ class HumanEgoPolicy(PreTrainedPolicy):
         self.T_align = np.asarray(
             serving_config.extrinsics["T_EE_from_hand"], np.float32
         )
+        self.grasp_assist = serving_config.deployment.get("grasp_assist", {})
         self.trajectory_smoothing = serving_config.deployment.get(
             "trajectory_smoothing", {}
         )
@@ -203,6 +303,23 @@ class HumanEgoPolicy(PreTrainedPolicy):
             raise ValueError(
                 "ICTPolicy produced a non-finite or malformed action chunk"
             )
+        poses, assist = _assist_grasp_poses(
+            poses, grasp, scene, self.T_align, self.grasp_assist
+        )
+        if assist is not None:
+            actions[:, :3] = poses[:, :3, 3]
+            actions[:, 3:9] = poses[:, :3, :2].reshape(50, 6)
+            logger.info(
+                "grasp_assist_applied %s target=%s close_step=%d dist_m=%.4f correction_cam_m=%s",
+                request_tag(),
+                assist["target_object_key"],
+                assist["close_idx"],
+                assist["dist_m"],
+                assist["correction_cam_m"],
+            )
+            if trace:
+                trace.json("output/grasp_assist.json", assist)
+                trace.array("output/assisted_ee_actions.npy", actions)
         smoothing = self.trajectory_smoothing
         if smoothing.get("enabled", False):
             # The scene stores the measured EE pose in the model hand convention.

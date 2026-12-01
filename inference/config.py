@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from sys import float_info
 from typing import Any
 
 import numpy as np
@@ -38,6 +39,67 @@ def _resolve_path(value: str, source: Path) -> Path:
         raise ValueError(f"{source}: expected a nonempty file path, got {value!r}")
     path = Path(value).expanduser()
     return (path if path.is_absolute() else source.parent / path).resolve()
+
+
+def _is_finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and -float_info.max <= value <= float_info.max
+
+
+def _grasp_assist_settings(settings: Any, prompts: dict[str, str]) -> dict[str, Any]:
+    section = "deployment.grasp_assist"
+    defaults = {
+        "enabled": False,
+        "target_object_key": None,
+        "grasp_threshold": 0.65,
+        "trigger_distance_m": 0.15,
+        "position_gain": 0.8,
+        "max_correction_m": 0.08,
+        "target_offset_cam_m": [0.0, 0.0, 0.0],
+        "approach_ramp_steps": 12,
+        "hold_steps": 6,
+        "release_ramp_steps": 12,
+    }
+    if not isinstance(settings, dict):
+        raise ValueError(f"{section} must be a mapping")
+    if settings.keys() - defaults.keys():
+        raise ValueError(f"{section} has unknown settings")
+    settings = defaults | settings
+    if type(settings["enabled"]) is not bool:
+        raise ValueError(f"{section}.enabled must be a boolean")
+    key = settings["target_object_key"]
+    if key is not None and (not isinstance(key, str) or key not in prompts):
+        raise ValueError(
+            f"{section}.target_object_key must be null or name an object prompt"
+        )
+    threshold = settings["grasp_threshold"]
+    if type(threshold) is not float or not 0 < threshold < 1:
+        raise ValueError(f"{section}.grasp_threshold must be a float in (0, 1)")
+    for name in ("trigger_distance_m", "position_gain", "max_correction_m"):
+        value = settings[name]
+        if not _is_finite_number(value):
+            raise ValueError(f"{section}.{name} must be a finite number")
+        settings[name] = float(value)
+    if settings["trigger_distance_m"] <= 0:
+        raise ValueError(f"{section}.trigger_distance_m must be positive")
+    if not 0 <= settings["position_gain"] <= 1:
+        raise ValueError(f"{section}.position_gain must be in [0, 1]")
+    if settings["max_correction_m"] < 0:
+        raise ValueError(f"{section}.max_correction_m must be non-negative")
+    offset = settings["target_offset_cam_m"]
+    if (
+        not isinstance(offset, (list, tuple))
+        or len(offset) != 3
+        or not all(_is_finite_number(value) for value in offset)
+    ):
+        raise ValueError(
+            f"{section}.target_offset_cam_m must contain three finite numbers"
+        )
+    settings["target_offset_cam_m"] = [float(value) for value in offset]
+    for name in ("approach_ramp_steps", "hold_steps", "release_ramp_steps"):
+        steps = settings[name]
+        if type(steps) is not int or steps < 0:
+            raise ValueError(f"{section}.{name} must be a non-negative integer")
+    return settings
 
 
 def load_config(path: str | Path) -> InferenceConfig:
@@ -159,6 +221,9 @@ def load_config(path: str | Path) -> InferenceConfig:
             raise ValueError(f"deployment.trajectory_smoothing.{name} must be in [0, 1)")
         smoothing[name] = float(alpha)
     deployment["trajectory_smoothing"] = smoothing
+    deployment["grasp_assist"] = _grasp_assist_settings(
+        deployment.get("grasp_assist", {}), prompts
+    )
 
     return InferenceConfig(
         source=source,

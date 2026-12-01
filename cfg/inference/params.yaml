@@ -109,3 +109,14 @@ deployment:
     enabled: false
     alpha_pos: 0.5
     alpha_rot: 0.5
+  grasp_assist:
+    enabled: false
+    target_object_key: null  # null selects the object nearest the predicted closing EE
+    grasp_threshold: 0.65
+    trigger_distance_m: 0.15
+    position_gain: 0.8
+    max_correction_m: 0.08
+    target_offset_cam_m: [0.0, 0.0, 0.0]  # metres in the left rectified optical frame
+    approach_ramp_steps: 12
+    hold_steps: 6
+    release_ramp_steps: 12

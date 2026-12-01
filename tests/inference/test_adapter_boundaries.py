@@ -1,10 +1,14 @@
 """Boundary failures use a stub; neural/ODE parity is checked by run_gpu_validation."""
 
+from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
+import yaml
+from scipy.spatial.transform import Rotation
 
 from lerobot_policy_humanego.data_types import (
     ObjectState,
@@ -13,8 +17,12 @@ from lerobot_policy_humanego.data_types import (
     StereoFrame,
 )
 from lerobot_policy_humanego import modeling_humanego
+from lerobot_policy_humanego.config import load_config
 from lerobot_policy_humanego.configuration_humanego import HumanEgoConfig
-from lerobot_policy_humanego.modeling_humanego import HumanEgoPolicy
+from lerobot_policy_humanego.modeling_humanego import HumanEgoPolicy, _assist_grasp_poses
+
+
+PARAMS = Path(__file__).resolve().parents[2] / "cfg/inference/params.yaml"
 
 
 def adapter_input(frame_mode="anchor_frame"):
@@ -31,6 +39,7 @@ def adapter_input(frame_mode="anchor_frame"):
     original.infer.return_value = ({"right": (pos, rot, grasp)}, 0.2)
     adapter.policy = original
     adapter.T_align = np.eye(4)
+    adapter.grasp_assist = {}
     adapter.trajectory_smoothing = {}
     image = np.zeros((480, 640, 3), np.uint8)
     obj = ObjectState(np.eye(4))
@@ -124,3 +133,241 @@ def test_smoothing_starts_from_each_measured_ee_pose(monkeypatch):
     prepared.scene.hand_in_cam[0, 3] = 0.3
     actions = adapter.predict_action_chunk(prepared).numpy()[0]
     np.testing.assert_allclose(actions[:2, 0], [0.3, 0.35])
+
+
+@pytest.fixture
+def grasp_assist_settings():
+    return load_config(PARAMS).deployment["grasp_assist"] | {"enabled": True}
+
+
+@pytest.fixture
+def grasp_assist_params(tmp_path):
+    params = yaml.safe_load(PARAMS.read_text(encoding="utf-8"))
+    for name in ("intrinsics_path", "extrinsics_path"):
+        params["camera"][name] = str(PARAMS.parent / params["camera"][name])
+    return tmp_path / "params.yaml", params
+
+
+def test_grasp_assist_config_defaults_and_normalization(grasp_assist_params):
+    path, params = grasp_assist_params
+    expected_defaults = params["deployment"].pop("grasp_assist")
+    path.write_text(yaml.safe_dump(params), encoding="utf-8")
+    assert load_config(path).deployment["grasp_assist"] == expected_defaults
+    assert expected_defaults["enabled"] is False
+
+    configured = {
+        "enabled": True,
+        "target_object_key": "obj2",
+        "trigger_distance_m": 1,
+        "position_gain": 1,
+        "max_correction_m": 0,
+        "target_offset_cam_m": [1, 0, -0.25],
+        "approach_ramp_steps": 0,
+        "hold_steps": 0,
+        "release_ramp_steps": 0,
+    }
+    params["deployment"]["grasp_assist"] = configured
+    path.write_text(yaml.safe_dump(params), encoding="utf-8")
+    settings = load_config(path).deployment["grasp_assist"]
+    assert settings == (expected_defaults | configured)
+    for key in ("trigger_distance_m", "position_gain", "max_correction_m"):
+        assert type(settings[key]) is float
+    assert all(type(value) is float for value in settings["target_offset_cam_m"])
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        (None, "must be a mapping"),
+        ({"unexpected": 1}, "unknown settings"),
+        ({"enabled": 1}, "enabled"),
+        ({"target_object_key": "missing"}, "target_object_key"),
+        ({"target_object_key": ["obj2"]}, "target_object_key"),
+        ({"grasp_threshold": 0.0}, "grasp_threshold"),
+        ({"grasp_threshold": 1.0}, "grasp_threshold"),
+        ({"grasp_threshold": "0.65"}, "grasp_threshold"),
+        ({"trigger_distance_m": 0}, "trigger_distance_m"),
+        ({"trigger_distance_m": float("inf")}, "trigger_distance_m"),
+        ({"position_gain": 1.01}, "position_gain"),
+        ({"position_gain": False}, "position_gain"),
+        ({"max_correction_m": -0.01}, "max_correction_m"),
+        ({"max_correction_m": float("nan")}, "max_correction_m"),
+        ({"target_offset_cam_m": [0, 0]}, "target_offset_cam_m"),
+        ({"target_offset_cam_m": [0, 0, float("nan")]}, "target_offset_cam_m"),
+        ({"target_offset_cam_m": [0, 0, "0"]}, "target_offset_cam_m"),
+        ({"approach_ramp_steps": -1}, "approach_ramp_steps"),
+        ({"hold_steps": True}, "hold_steps"),
+        ({"release_ramp_steps": 2.0}, "release_ramp_steps"),
+    ],
+)
+def test_invalid_grasp_assist_config(grasp_assist_params, settings, message):
+    path, params = grasp_assist_params
+    params["deployment"]["grasp_assist"] = settings
+    path.write_text(yaml.safe_dump(params), encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"deployment\.grasp_assist.*{message}"):
+        load_config(path)
+
+
+def test_grasp_assist_ramps_and_holds_with_bounded_correction(grasp_assist_settings):
+    _, prepared, _ = adapter_input()
+    prepared.scene.objects["bread"].T_in_cam[:3, 3] = [0.10, 0.08, 0]
+    settings = grasp_assist_settings | {
+        "target_object_key": "bread",
+        "approach_ramp_steps": 3,
+        "hold_steps": 2,
+        "release_ramp_steps": 2,
+        "max_correction_m": 0.05,
+    }
+    poses = np.tile(np.eye(4), (10, 1, 1))
+    poses[:, 0, 3] = np.arange(10) * 0.01
+    angles = np.arange(10) * 10.0
+    poses[:, :3, :3] = Rotation.from_euler("z", angles, degrees=True).as_matrix()
+    original = poses.copy()
+    grasp = np.array([0.0, 0.0, 0.64, 0.64, 0.65, 0.9, 0.9, 0.9, 0.9, 0.9])
+
+    assisted, meta = _assist_grasp_poses(
+        poses, grasp, prepared.scene, np.eye(4), settings
+    )
+
+    correction = np.array([0.03, 0.04, 0])
+    np.testing.assert_allclose(meta["correction_cam_m"], correction)
+    assert meta["dist_m"] == pytest.approx(0.10)
+    assert meta["close_idx"] == 4
+    expected_pos = poses[:, :3, 3].copy()
+    expected_pos[2:4] += np.array([[7 / 27], [20 / 27]]) * correction
+    expected_pos[4:6] = [0.07, 0.04, 0]
+    release_weights = np.array([20 / 27, 7 / 27])
+    expected_pos[6:8] += release_weights[:, None] * [0.02, 0.04, 0]
+    np.testing.assert_allclose(assisted[:, :3, 3], expected_pos)
+    angles[5] = angles[4]
+    angles[6:8] -= 10 * release_weights
+    expected_rot = Rotation.from_euler("z", angles, degrees=True).as_matrix()
+    np.testing.assert_allclose(assisted[:, :3, :3], expected_rot, atol=1e-12)
+    np.testing.assert_array_equal(assisted[[0, 1, 8, 9]], poses[[0, 1, 8, 9]])
+    np.testing.assert_array_equal(poses, original)
+
+    for horizon in (5, 7):
+        truncated, _ = _assist_grasp_poses(
+            poses[:horizon], grasp[:horizon], prepared.scene, np.eye(4), settings
+        )
+        np.testing.assert_allclose(truncated, assisted[:horizon], atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("target_key", "expected_key", "target_ee"),
+    [(None, "plate", [0.03, -0.06, 0.01]), ("bread", "bread", [0.07, 0.0, 0.01])],
+)
+def test_grasp_assist_target_and_alignment(
+    grasp_assist_settings, target_key, expected_key, target_ee
+):
+    _, prepared, _ = adapter_input()
+    scene = prepared.scene
+    scene.gripper = 0.5
+    scene.objects["bread"].T_in_cam[:3, 3] = [0.06, 0.02, 0.0]
+    scene.objects["plate"].T_in_cam[:3, 3] = [0.02, -0.04, 0.0]
+    settings = grasp_assist_settings | {
+        "target_object_key": target_key,
+        "position_gain": 1.0,
+        "target_offset_cam_m": [0.01, 0.0, 0.01],
+        "hold_steps": 0,
+        "release_ramp_steps": 1,
+    }
+    poses = np.tile(np.eye(4), (3, 1, 1))
+    poses[0, :2, :2] = [[0, -1], [1, 0]]
+    T_align = np.eye(4)
+    T_align[:3, :3] = Rotation.from_euler("z", 30, degrees=True).as_matrix()
+    T_align[0, 3] = 0.02
+
+    assisted, meta = _assist_grasp_poses(
+        poses, [0.9, 0.9, 0.9], scene, T_align, settings
+    )
+
+    assert meta["target_object_key"] == expected_key
+    assert meta["close_idx"] == 0
+    target_ee = np.asarray(target_ee)
+    np.testing.assert_allclose(
+        assisted[:, :3, 3], [target_ee, target_ee / 2, [0, 0, 0]], atol=1e-12
+    )
+    np.testing.assert_array_equal(assisted[:, :3, :3], poses[:, :3, :3])
+
+
+@pytest.mark.parametrize(
+    ("scene_changes", "settings_changes", "grasp"),
+    [
+        ({}, {"enabled": False}, 0.9),
+        ({"gripper": 0.51}, {}, 0.9),
+        ({"latched_object": "bread"}, {}, 0.9),
+        ({"objects": {}}, {}, 0.9),
+        ({}, {"target_object_key": "missing"}, 0.9),
+        ({}, {"trigger_distance_m": 0.05}, 0.9),
+        ({}, {}, 0.64),
+    ],
+)
+def test_grasp_assist_skips(grasp_assist_settings, scene_changes, settings_changes, grasp):
+    _, prepared, _ = adapter_input()
+    prepared.scene.objects["bread"].T_in_cam[0, 3] = 0.10
+    prepared.scene.objects["plate"].T_in_cam[0, 3] = 0.12
+    scene = replace(prepared.scene, **scene_changes)
+    settings = grasp_assist_settings | settings_changes
+    poses = np.eye(4)[None]
+
+    assisted, meta = _assist_grasp_poses(poses, [grasp], scene, np.eye(4), settings)
+
+    assert assisted is poses
+    assert meta is None
+
+
+@pytest.mark.parametrize("invalid", ["target", "rotation"])
+def test_grasp_assist_skips_unusable_geometry(grasp_assist_settings, invalid):
+    _, prepared, _ = adapter_input()
+    scene = prepared.scene
+    settings = grasp_assist_settings | {"target_object_key": "bread"}
+    poses = np.eye(4)[None]
+    if invalid == "target":
+        scene.objects["bread"].T_in_cam[0, 3] = np.nan
+    else:
+        poses[0, 0, 0] = 0.0
+
+    assisted, meta = _assist_grasp_poses(poses, [0.9], scene, np.eye(4), settings)
+
+    assert assisted is poses
+    assert meta is None
+
+
+def test_adapter_traces_grasp_assist_before_smoothing(grasp_assist_settings, monkeypatch):
+    adapter, prepared, grasp = adapter_input()
+    grasp[1] = 0.9
+    prepared.scene.objects["bread"].T_in_cam[0, 3] = 0.10
+    adapter.grasp_assist = grasp_assist_settings | {
+        "target_object_key": "bread",
+        "approach_ramp_steps": 0,
+        "hold_steps": 0,
+        "release_ramp_steps": 0,
+    }
+    adapter.trajectory_smoothing = {"enabled": True, "alpha_pos": 0.5, "alpha_rot": 0.0}
+    adapter.policy.prepare_image.return_value = torch.zeros((1, 3, 1, 1))
+    trace = Mock()
+    trace_arrays = {}
+
+    def capture_output(name, value):
+        if name.startswith("output/"):
+            trace_arrays[name] = value.copy()
+
+    trace.array.side_effect = capture_output
+    monkeypatch.setattr(modeling_humanego, "current_trace", lambda: trace)
+    record_done = Mock()
+    monkeypatch.setattr(modeling_humanego, "record_done_probability", record_done)
+
+    actions = adapter.predict_action_chunk(prepared).numpy()[0]
+
+    raw = trace_arrays["output/predicted_ee_actions.npy"]
+    assisted = trace_arrays["output/assisted_ee_actions.npy"]
+    np.testing.assert_array_equal(raw[:, 0], np.zeros(50))
+    np.testing.assert_allclose(assisted[:3, 0], [0, 0.08, 0])
+    np.testing.assert_allclose(actions[:3, 0], [0, 0.04, 0.02])
+    np.testing.assert_array_equal(actions[:, -1], grasp[:, 0])
+    (name, meta), _ = trace.json.call_args
+    assert name == "output/grasp_assist.json"
+    assert meta["target_object_key"] == "bread"
+    assert meta["close_idx"] == 1
+    record_done.assert_called_once_with(0.2)

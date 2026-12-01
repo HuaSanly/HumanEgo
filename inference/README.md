@@ -47,6 +47,14 @@ humanego-policy-server --config_path cfg/inference/params.yaml
 
 DINO、SAM2 和 LaMa 按固定 Hub revision 从缓存加载。缓存完整时可设 `HF_HUB_OFFLINE=1`。
 
+### 抓取辅助
+
+`deployment.grasp_assist.enabled` 默认是 `false`。开启后，实测夹爪值 `<= 0.5` 且未锁定物体时，服务以动作块内第一个 `grasp >= grasp_threshold`（默认 `0.65`）的点为闭合起点。`target_object_key: null` 选择距该预测末端最近的物体，也可指定 `object_prompts` 中的键，例如 `pick_cube` 的 `obj2` 或 `serve_bread` 的 `obj1`。
+
+目标手中心为物体中心加 `target_offset_cam_m`，单位为米，坐标系为左目校正光学坐标系。服务用 `T_EE_from_hand` 和闭合起点姿态换算末端目标。距离超过 `trigger_distance_m`（默认 `0.15` m）时跳过；其余情况按 `position_gain`（默认 `0.8`）修正闭合起点，修正向量长度最多为 `max_correction_m`（默认 `0.08` m）。
+
+`approach_ramp_steps`、`hold_steps`、`release_ramp_steps` 默认为 `12 / 6 / 12`。修正量平滑渐入，闭合时稳定末端位置和姿态，随后将两者的残余偏差平滑衰减至原预测。保持步数设为 `0` 时，闭合阶段仅修正闭合点的位置，退出阶段仅衰减位置偏差。抓取辅助在轨迹平滑前执行，并沿用模型的夹爪概率和 `done_prob`。应用时记录 `grasp_assist_applied`，`full` 诊断还保存原始的 `output/predicted_ee_actions.npy`、辅助后的 `output/assisted_ee_actions.npy` 和 `output/grasp_assist.json`。
+
 ### 动作轨迹平滑
 
 `deployment.trajectory_smoothing.enabled` 默认是 `false`。设为 `true` 并重启后，服务从每次观测的实测末端位姿出发，对 50 步目标位置做 EMA，对姿态做 Slerp。`alpha_pos` 和 `alpha_rot` 表示上一平滑位姿的权重，默认均为 `0.5`，取值为 `[0, 1)`。`0` 直通对应分量。权重越大，位姿响应越慢。夹爪概率、`done_prob` 和 30 Hz 动作频率沿用原有约定。

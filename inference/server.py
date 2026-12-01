@@ -124,6 +124,9 @@ def load_runner(
     smoothing = config.deployment.get("trajectory_smoothing", {})
     if smoothing.get("enabled", False):
         fingerprint["trajectory_smoothing"] = smoothing
+    grasp_assist = config.deployment.get("grasp_assist", {})
+    if grasp_assist.get("enabled", False):
+        fingerprint["grasp_assist"] = grasp_assist
     identity = "sha256:" + hashlib.sha256(
         json.dumps(fingerprint, sort_keys=True, allow_nan=False).encode("utf-8")
     ).hexdigest()

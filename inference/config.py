@@ -159,7 +159,7 @@ def load_config(path: str | Path, *, task: str | None = None) -> InferenceConfig
                 f"{source}: invalid task name {task_name!r}. "
                 "Use letters, digits, '_' or '-'."
             )
-        tasks_dir = _resolve_path(values.get("tasks_dir", "../tasks"), source)
+        tasks_dir = _resolve_path(values.get("tasks_dir", "tasks"), source)
         task_source = (tasks_dir / f"{task_name}.yaml").resolve()
         task_cfg = _read_task(task_source, task_name)
 

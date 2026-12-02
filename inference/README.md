@@ -29,11 +29,11 @@ bash setup.sh inference
 | 文件 | 内容 |
 | --- | --- |
 | `cfg/inference/params.yaml` | 默认任务、感知模型 revision、深度范围、场景超时、绘图与部署设置 |
-| `cfg/tasks/<task>.yaml` | 任务的 checkpoint、放置区域与物体提示词 |
+| `cfg/inference/tasks/<task>.yaml` | 任务的 checkpoint、放置区域与物体提示词 |
 | `intrinsics.yaml` | 左右校正内参、`image_size_hw: [480,640]`、`rectified: true` |
 | `extrinsics.yaml` | 米制 `T_left_from_right`、`T_EE_from_hand` |
 
-`params.yaml` 中的 `task: pick_cube` 选择默认任务。`tasks_dir: ../tasks` 相对于 `params.yaml`，省略时也默认使用 `../tasks`。任务名对应文件名，例如 `serve_bread` 对应 `cfg/tasks/serve_bread.yaml`。任务文件必须包含 `ckpt`、`anchor_key` 和 `object_prompts`。任务文件可覆盖 `noise_seed`、`noise_path`，或合并 `object_colors`、`grasp_assist`。其中的 `ckpt` 和 `noise_path` 相对于任务文件解析。
+`params.yaml` 中的 `task: pick_cube` 选择默认任务。`tasks_dir: tasks` 相对于 `params.yaml`，省略时也默认使用 `tasks`。任务名对应文件名，例如 `serve_bread` 对应 `cfg/inference/tasks/serve_bread.yaml`。任务文件必须包含 `ckpt`、`anchor_key` 和 `object_prompts`。任务文件可覆盖 `noise_seed`、`noise_path`，或合并 `object_colors`、`grasp_assist`。其中的 `ckpt` 和 `noise_path` 相对于任务文件解析。
 
 配置了任务时，任务中的字段优先于同名的内联配置。旧版配置可继续在 `policy` 和 `perception` 中定义任务参数。
 

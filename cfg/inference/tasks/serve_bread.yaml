@@ -1,4 +1,4 @@
-ckpt: ../../runs/serve_bread/humanego_off/latest.pt
+ckpt: ../../../runs/serve_bread/humanego_off/latest.pt
 anchor_key: obj2
 object_prompts:
   obj1: piece of bread .

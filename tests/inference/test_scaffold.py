@@ -35,7 +35,7 @@ from lerobot_policy_humanego.processor_humanego import (
 
 ROOT = Path(__file__).resolve().parents[2]
 PARAMS = ROOT / "cfg" / "inference" / "params.yaml"
-TASKS = ROOT / "cfg" / "tasks"
+TASKS = ROOT / "cfg" / "inference" / "tasks"
 
 
 class ScaffoldTests(unittest.TestCase):

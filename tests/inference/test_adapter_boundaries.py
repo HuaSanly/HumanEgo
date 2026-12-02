@@ -226,7 +226,7 @@ def grasp_assist_settings():
 @pytest.fixture
 def grasp_assist_params(tmp_path):
     params = yaml.safe_load(PARAMS.read_text(encoding="utf-8"))
-    params["tasks_dir"] = str((PARAMS.parent / "../tasks").resolve())
+    params["tasks_dir"] = str((PARAMS.parent / "tasks").resolve())
     for name in ("intrinsics_path", "extrinsics_path"):
         params["camera"][name] = str(PARAMS.parent / params["camera"][name])
     return tmp_path / "params.yaml", params

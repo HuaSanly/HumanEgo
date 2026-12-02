@@ -1,5 +1,5 @@
 task: pick_cube
-tasks_dir: ../tasks
+tasks_dir: tasks
 
 # Paths are relative to this file; BRX calibration remains explicitly unmeasured.
 policy:

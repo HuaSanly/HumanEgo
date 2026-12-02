@@ -10,6 +10,7 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 from .release_assist import release_geometry
+from .scene import pick_cube_name, pick_cube_objects
 
 
 class SafeWithdrawal:
@@ -18,6 +19,9 @@ class SafeWithdrawal:
         self.m = env.m
         self.d = mujoco.MjData(self.m)
         self.side = side
+        self.cube_name = pick_cube_name(side, env.obj_bodies)
+        self.cube_body = env.obj_bodies[self.cube_name]
+        self.props = pick_cube_objects(env.cfg)
         self.clearance = float(config.get("rim_clearance", 0.02))
         self.margin = float(config.get("collision_margin", 0.003))
         self.joint_step = float(config.get("joint_step", 0.025))
@@ -52,13 +56,31 @@ class SafeWithdrawal:
         self.moving = moving
         self.arm_geoms = np.array([g for g in range(self.m.ngeom) if active[g] and self.m.geom_bodyid[g] in moving])
         self.distal_geoms = np.array([g for g in range(self.m.ngeom) if self.m.geom_bodyid[g] in distal])
-        self.obstacles = np.array([g for g in range(self.m.ngeom) if active[g]
-            and not self.m.body(int(self.m.geom_bodyid[g])).name.startswith(self.arm.prefix)])
+        same_model = {b for b in range(self.m.nbody) if self.m.body(b).name.startswith(self.arm.prefix)}
+        excluded = same_model
+        if self.arm.robot.shared_body:
+            excluded = moving.copy()
+            # Fixed base/torso ancestors are part of this shoulder assembly.
+            parent = int(self.m.body_parentid[root])
+            while parent:
+                if parent in same_model:
+                    excluded.add(parent)
+                parent = int(self.m.body_parentid[parent])
+            # MuJoCo encodes each explicit body pair in a 32-bit signature.
+            for signature in self.m.exclude_signature:
+                first, second = divmod(int(signature), 1 << 16)
+                if first in moving:
+                    excluded.add(second)
+                if second in moving:
+                    excluded.add(first)
+        self.obstacles = np.flatnonzero(active & ~np.isin(self.m.geom_bodyid, list(excluded)))
         handles = [g for g in range(self.m.ngeom) if (self.m.geom(g).name or "").startswith("container_handle_")]
         self.obstacles = np.unique(np.r_[self.obstacles, handles]).astype(int)
         self.container = env.obj_bodies["container"]
         self.container_geoms = np.flatnonzero((self.m.geom_bodyid == self.container) & active)
-        self.box = np.asarray(env.cfg["scene"]["objects"]["container"]["size"]) / 2
+        self.box = np.asarray(self.props["container"]["size"]) / 2
+        other_robot_geoms = self.obstacles[np.isin(self.m.geom_bodyid[self.obstacles], list(same_model))]
+        self.carried_obstacles = np.union1d(self.container_geoms, other_robot_geoms)
 
     def _pose(self, q):
         self.d.qpos[:] = self.env.d.qpos
@@ -74,7 +96,7 @@ class SafeWithdrawal:
             hand[:3, :3] = self.d.site_xmat[self.arm.sid].reshape(3, 3)
             hand[:3, 3] = self.d.site_xpos[self.arm.sid]
             cube = hand @ self.arm.C @ self.held_cube_in_tcp
-            address = self.env.obj_free_qadr["cube"]
+            address = self.env.obj_free_qadr[self.cube_name]
             self.d.qpos[address:address + 3] = cube[:3, 3]
             self.d.qpos[address + 3:address + 7] = Rotation.from_matrix(cube[:3, :3]).as_quat()[[3, 0, 1, 2]]
         mujoco.mj_fwdPosition(self.m, self.d)
@@ -84,22 +106,22 @@ class SafeWithdrawal:
         margin = min(self.margin, 0.001) if self.holding and not self.open_geometry else self.margin
         for c in self.d.contact[:self.d.ncon]:
             bodies = self.m.geom_bodyid[c.geom]
-            held_cube = self.holding and self.env.obj_bodies["cube"] in bodies
+            held_cube = self.holding and self.cube_body in bodies
             if not held_cube and any(int(b) in self.moving for b in bodies) and c.dist < -0.0001:
                 return False
         for g in self.arm_geoms:
             distances = np.linalg.norm(self.d.geom_xpos[self.obstacles] - self.d.geom_xpos[g], axis=1)
             nearby = self.obstacles[distances < self.m.geom_rbound[self.obstacles] + self.m.geom_rbound[g] + margin]
             for other in nearby:
-                if self.holding and self.m.geom_bodyid[other] == self.env.obj_bodies["cube"]:
+                if self.holding and self.m.geom_bodyid[other] == self.cube_body:
                     continue
                 distance = mujoco.mj_geomDistance(self.m, self.d, int(g), int(other), margin, None)
                 if distance < margin:
                     return False
         if self.holding:
-            cube_geoms = np.flatnonzero(self.m.geom_bodyid == self.env.obj_bodies["cube"])
+            cube_geoms = np.flatnonzero(self.m.geom_bodyid == self.cube_body)
             for g in cube_geoms:
-                for other in self.container_geoms:
+                for other in self.carried_obstacles:
                     if mujoco.mj_geomDistance(self.m, self.d, int(g), int(other), margin, None) < margin:
                         return False
         return True
@@ -147,7 +169,7 @@ class SafeWithdrawal:
         self.holding = True
         start = self.arm.get_j()
         T = self.arm.T_base_in_world @ self.arm.get_T_ee_in_base()
-        cube_in_hand = np.linalg.inv(T) @ self.env.body_T_world("cube")
+        cube_in_hand = np.linalg.inv(T) @ self.env.body_T_world(self.cube_name)
         self.held_cube_in_tcp = cube_in_hand
         release = self.env.cfg["control"].get("release_assist", {})
         xaxis = T[:3, 0].copy()
@@ -165,8 +187,8 @@ class SafeWithdrawal:
                 continue
             predicted = self.arm.T_base_in_world @ self.arm.fk_raw(q) @ cube_in_hand
             if release_geometry(predicted, self.env.body_T_world("container"),
-                    self.env.cfg["scene"]["objects"], float(release.get("interior_margin", 0.005)),
-                    float(release.get("max_height_above_rim", 0.08))):
+                    self.props, float(release.get("interior_margin", 0.005)),
+                    float(release.get("max_height_above_rim", 0.08)), cube_key=self.cube_name):
                 continue
             self.open_geometry = False
             if not self.edge_free(start, q):
@@ -195,9 +217,9 @@ class SafeWithdrawal:
         arrived = np.max(abs(self.arm.get_j() - q)) < 0.008 and np.max(abs(self.env.d.qvel[self.arm.dadr])) < 0.05
         if arrived and t - self.commanded >= duration and self.clear_of_rim(self.arm.get_j()):
             release = self.env.cfg["control"].get("release_assist", {})
-            reason = release_geometry(self.env.body_T_world("cube"), self.env.body_T_world("container"),
-                self.env.cfg["scene"]["objects"], float(release.get("interior_margin", 0.005)),
-                float(release.get("max_height_above_rim", 0.08)))
+            reason = release_geometry(self.env.body_T_world(self.cube_name), self.env.body_T_world("container"),
+                self.props, float(release.get("interior_margin", 0.005)),
+                float(release.get("max_height_above_rim", 0.08)), cube_key=self.cube_name)
             if reason:
                 self.reason = "release_geometry:" + reason
                 self.hold(t)
@@ -235,9 +257,10 @@ class SafeWithdrawal:
         self.index = 0
         self.holding = False
         self.open_geometry = True
-        home = np.asarray(self.arm.robot.home_joints, float)
+        home = np.asarray(self.arm.home_joints, float)
         T = self.arm.T_base_in_world @ self.arm.get_T_ee_in_base()
         self.reason = "no_collision_free_exit"
+        outward = -1 if self.side == "right" else 1
         # Keep the wrist fixed while clearing the rim, then test the entire
         # joint-space return sweep; no motion is issued while searching.
         for dz in (0.0, 0.01, 0.02, 0.03, 0.04, 0.06):
@@ -252,7 +275,8 @@ class SafeWithdrawal:
                 break
             # An outward waypoint keeps the hand outside the container before
             # changing wrist orientation toward its ready pose.
-            for dy in (-0.08, -0.14, -0.20, 0.08, 0.14):
+            for lateral in (0.08, 0.14, 0.20, -0.08, -0.14):
+                dy = outward * lateral
                 outer = xyz + [0, dy, 0]
                 mid = self._ik(outer, T[:3, :3], q)
                 if mid is not None and self.clear_of_rim(mid) and self.edge_free(q, mid) and self.edge_free(mid, home):

@@ -5,12 +5,13 @@ import mujoco
 import numpy as np
 
 from .container import contains_xy
+from .scene import pick_cube_name, pick_cube_objects
 
 
 def release_geometry(cube_pose: np.ndarray, container_pose: np.ndarray, props: dict,
-                     margin: float, max_height: float) -> str:
+                     margin: float, max_height: float, *, cube_key: str = "cube") -> str:
     """Return a blocking reason, or '' for a clear, short gravity drop into the cavity."""
-    half = np.asarray(props["cube"]["size"], float) / 2
+    half = np.asarray(props[cube_key]["size"], float) / 2
     corners = np.array([[x, y, z] for x in (-half[0], half[0])
                         for y in (-half[1], half[1]) for z in (-half[2], half[2])])
     relative = np.linalg.inv(container_pose) @ cube_pose
@@ -40,6 +41,8 @@ class ReleaseAssist:
 
     def __init__(self, env, side: str, config: dict):
         self.env, self.side, self.config = env, side, dict(config)
+        self.cube_name = pick_cube_name(side, env.obj_bodies)
+        self.props = pick_cube_objects(env.cfg)
         self.enabled = bool(config.get("enabled", False))
         self.wait_time = float(config.get("wait_time", 1.0))
         self.margin = float(config.get("interior_margin", 0.005))
@@ -67,7 +70,7 @@ class ReleaseAssist:
             col = (env.m.geom_contype > 0) | (env.m.geom_conaffinity > 0)
             fingers = [env.m.body(arm.prefix + name).id for name in arm.robot.finger_bodies[:2]]
             self._pad_geoms = [np.flatnonzero((env.m.geom_bodyid == body) & col) for body in fingers]
-            self._cube_geoms = np.flatnonzero(env.m.geom_bodyid == env.obj_bodies["cube"])
+            self._cube_geoms = np.flatnonzero(env.m.geom_bodyid == env.obj_bodies[self.cube_name])
         forces = np.zeros(2)
         force = np.zeros(6)
         for contact_id in range(env.d.ncon):
@@ -88,15 +91,16 @@ class ReleaseAssist:
         env, arm = self.env, self.env.arms[self.side]
         if not self._holding_cube():
             return "not_holding_cube"
-        reason = release_geometry(env.body_T_world("cube"), env.body_T_world("container"),
-                                  env.cfg["scene"]["objects"], self.margin, self.max_height)
+        cube = self.cube_name
+        reason = release_geometry(env.body_T_world(cube), env.body_T_world("container"),
+                                  self.props, self.margin, self.max_height, cube_key=cube)
         if reason:
             return reason
         container_velocity = self._velocity(mujoco.mjtObj.mjOBJ_BODY, env.obj_bodies["container"])
-        cube_velocity = self._velocity(mujoco.mjtObj.mjOBJ_BODY, env.obj_bodies["cube"])
+        cube_velocity = self._velocity(mujoco.mjtObj.mjOBJ_BODY, env.obj_bodies[cube])
         hand_velocity = self._velocity(mujoco.mjtObj.mjOBJ_SITE, arm.sid)
         container_pos = env.object_pos("container")
-        for velocity, position in ((cube_velocity, env.object_pos("cube")),
+        for velocity, position in ((cube_velocity, env.object_pos(cube)),
                                    (hand_velocity, env.d.site_xpos[arm.sid])):
             relative_linear = velocity[3:] - container_velocity[3:] - np.cross(
                 container_velocity[:3], position - container_pos)

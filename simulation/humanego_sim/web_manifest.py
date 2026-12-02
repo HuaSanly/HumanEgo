@@ -173,8 +173,11 @@ def validate(man: dict, web: Optional[str] = None) -> List[str]:
                 need(isinstance(r.get("success"), bool), f"{rid}: success must be a bool")
                 need(r.get("success") == all(v["success"] for v in r.get("per_side", {}).values()),
                      f"{rid}: success != all sides served")
-                names = (["container", "cube"] if c.get("task") == "pick_cube"
-                         else ["plate"] + [f"bread_{s}" for s in sides])
+                if c.get("task") == "pick_cube":
+                    cubes = ["cube"] if c.get("mode") == "single" else ["cube_right", "cube_left"]
+                    names = list(c["objects"]) if c.get("objects") else ["container", *cubes]
+                else:
+                    names = ["plate", *[f"bread_{s}" for s in sides]]
             for name in names:
                 need(len(r.get("scene", {}).get(name, [])) == 3, f"{rid}: scene.{name} must be [x, y, yaw]")
             need(r.get("fmt", "json") in ("json", "bin"), f"{rid}: bad fmt")

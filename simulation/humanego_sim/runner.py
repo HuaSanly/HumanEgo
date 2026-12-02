@@ -35,6 +35,7 @@ from .env import REPO_ROOT, ServeBreadSim
 from .perception import SideObjects, SimPerception, mirror_pose, split_mask_by_x
 from .release_assist import ReleaseAssist
 from .realtime import RealtimeInference, remaining_plan
+from .scene import pick_cube_name, pick_cube_objects
 from .withdrawal import SafeWithdrawal
 
 if REPO_ROOT not in sys.path:
@@ -99,11 +100,13 @@ class EpisodeRunner:
             raise ValueError("execution_mode must be sync or realtime")
         self.cfg = cfg
         self.task = cfg.get("task", "serve_bread")
-        if self.task == "pick_cube" and cfg.get("mode") != "single":
-            raise ValueError("pick_cube has one cube and uses the trained right-hand policy; choose --mode single")
         self.device = device
         self._policy_wall = 0.0
         self.env = env or ServeBreadSim(cfg)
+        if self.task == "pick_cube" and cfg.get("mode") == "bimanual":
+            missing = [s for s in self.env.sides if f"cube_{s}" not in self.env.obj_names]
+            if missing:
+                raise ValueError(f"bimanual pick_cube requires a cube for each arm; missing {', '.join(missing)}")
         self.policy = policy or load_policy(cfg, device)
         if self.policy.frame_mode not in ("camera_frame", "anchor_frame") or self.policy.action_mode != "absolute":
             raise NotImplementedError("sim runner supports camera_frame or anchor_frame + absolute checkpoints")
@@ -126,7 +129,7 @@ class EpisodeRunner:
         self.trace: Optional[dict] = None
 
     def _manipulated_body(self, side: str) -> str:
-        return "cube" if self.task == "pick_cube" else f"bread_{side}"
+        return pick_cube_name(side, self.env.obj_names) if self.task == "pick_cube" else f"bread_{side}"
 
     def _static_reference_anchor(self, side: str, so: SideObjects) -> ObjectState:
         label = f"anchor_frame: {side} anchor '{self.anchor_key}'"
@@ -225,9 +228,9 @@ class EpisodeRunner:
         return out
 
     def _side_mask(self, side: str, masks: Optional[dict] = None) -> np.ndarray:
-        """This arm's bread in the detector's mask (robot occluding, as DINO-SAM sees it)."""
+        """This arm's manipulated object in the detector's mask."""
         per = self.perception
-        full = (masks or per.detect_masks())["obj1"]
+        full = (masks or per.detect_masks())[per.split_key]
         if len(self.env.sides) > 1:
             full = split_mask_by_x(full, int(per.W * per.split_x_ratio))[side]
         return full > 0
@@ -274,18 +277,21 @@ class EpisodeRunner:
             return True
         geoms[side]["bread"] = b
         controller.reperceived(side, b)
-        if controller.ga_reperceive == "policy" and self.anchor_key in so.objs_meta:
+        split_key = self.perception.split_key
+        if (controller.ga_reperceive == "policy" and split_key in so.objs_meta
+                and self.anchor_key in ctx.objs.dynamic_obj_poses):
             from preprocess.OrientAnything import estimate_frame_pca1
-            m1 = so.objs_meta[self.anchor_key]
             obj, st = ctx.objs, ctx.hand
-            obj.objs_meta[self.anchor_key] = m1
-            obj.T_anchor_in_cam_static = m1["T_obj_in_cam_static"].copy()
-            obj.dynamic_obj_poses[self.anchor_key] = m1["T_obj_in_cam_static"].copy()
+            obj.objs_meta[split_key] = so.objs_meta[split_key]
+            if split_key == self.anchor_key:
+                obj.T_anchor_in_cam_static = so.T_anchor_in_cam_static.copy()
+                obj.dynamic_obj_poses[self.anchor_key] = so.T_anchor_in_cam_static.copy()
+            anchor_center = obj.dynamic_obj_poses[self.anchor_key][:3, 3]
             for k, m in obj.objs_meta.items():
                 if k == self.anchor_key or len(m.get("kpts_3d", [])) < 3:
                     continue
                 k3d = np.asarray(m["kpts_3d"], float)
-                T = estimate_frame_pca1(k3d, is_anchor=False, anchor_center_cam=m1["T_obj_in_cam_static"][:3, 3])[0]
+                T = estimate_frame_pca1(k3d, is_anchor=False, anchor_center_cam=anchor_center)[0]
                 Ti = np.linalg.inv(T)
                 obj.objs_meta[k] = dict(m, T_obj_in_cam_static=T, kpts_local=(Ti[:3, :3] @ k3d.T + Ti[:3, 3:4]).T)
                 obj.dynamic_obj_poses[k] = T.copy()
@@ -609,7 +615,8 @@ class EpisodeRunner:
         sides = env.sides
         self.perception = SimPerception(env, split_x_ratio=float(cc.get("split_x_ratio", 0.5)),
                                         n_init_frames=int(self.cfg.get("perception", {}).get("n_init_frames", 10)),
-                                        depth_noise=bool(self.cfg.get("perception", {}).get("depth_noise", True)))
+                                        depth_noise=bool(self.cfg.get("perception", {}).get("depth_noise", True)),
+                                        split_key="obj2" if self.task == "pick_cube" else "obj1")
         tr = self.trace
         self._prev_state = None
         if tr is not None:
@@ -955,31 +962,35 @@ class EpisodeRunner:
 
     def _evaluate_pick_cube(self, ctxs: Dict[str, SideCtx]) -> Dict[str, dict]:
         env = self.env
-        props = self.cfg["scene"]["objects"]
-        half = np.asarray(props["cube"]["size"]) / 2
-        corners = np.array([[x, y, z] for x in (-half[0], half[0])
-                            for y in (-half[1], half[1]) for z in (-half[2], half[2])])
-        relative = np.linalg.inv(env.body_T_world("container")) @ env.body_T_world("cube")
-        local = corners @ relative[:3, :3].T + relative[:3, 3]
-        container_half = np.asarray(props["container"]["size"]) / 2
-        wall = props["container"]["wall"]
-        inside = (np.all(np.abs(local[:, :2]) <= container_half[:2] - wall + 0.001)
-                  and local[:, 2].min() >= -container_half[2] + wall - 0.003
-                  and local[:, 2].max() <= container_half[2] + 0.003)
-        if props["container"].get("shape") == "rounded":
-            from .container import contains_points
-            inside = contains_points(local, props["container"])
-        da = env.obj_free_dadr["cube"]
-        speed = float(np.linalg.norm(env.d.qvel[da:da + 3]))
-        settled = speed < 0.05 and np.linalg.norm(env.d.qvel[da + 3:da + 6]) < 0.5
+        props = pick_cube_objects(self.cfg)
+        container = props["container"]
+        container_half = np.asarray(container["size"]) / 2
+        world_in_container = np.linalg.inv(env.body_T_world("container"))
+        wall = container["wall"]
         out = {}
         for side, ctx in ctxs.items():
+            cube_name = self._manipulated_body(side)
+            half = np.asarray(props[cube_name]["size"]) / 2
+            corners = np.array([[x, y, z] for x in (-half[0], half[0])
+                                for y in (-half[1], half[1]) for z in (-half[2], half[2])])
+            relative = world_in_container @ env.body_T_world(cube_name)
+            local = corners @ relative[:3, :3].T + relative[:3, 3]
+            if container.get("shape") == "rounded":
+                from .container import contains_points
+                inside = contains_points(local, container)
+            else:
+                inside = (np.all(np.abs(local[:, :2]) <= container_half[:2] - wall + 0.001)
+                          and local[:, 2].min() >= -container_half[2] + wall - 0.003
+                          and local[:, 2].max() <= container_half[2] + 0.003)
+            da = env.obj_free_dadr[cube_name]
+            speed = float(np.linalg.norm(env.d.qvel[da:da + 3]))
+            settled = speed < 0.05 and np.linalg.norm(env.d.qvel[da + 3:da + 6]) < 0.5
             released = not env.arms[side].gripper_cmd_closed()
             grasped = bool(ctx.hand["has_ever_grasped"])
             out[side] = {"success": bool(inside and settled and released and grasped),
                          "inside_container": bool(inside), "released": released, "grasped": grasped,
                          "settled": bool(settled), "cube_speed": round(speed, 4),
-                         "cube_z": round(float(env.object_pos("cube")[2]), 4),
+                         "cube_z": round(float(env.object_pos(cube_name)[2]), 4),
                          "cube_max_z": round(getattr(self, "_bread_max_z", {}).get(side, 0.0), 4),
                          "dist_to_container_center": round(float(np.linalg.norm(relative[:2, 3])), 4),
                          "done_reason": ctx.done_reason or "timeout"}

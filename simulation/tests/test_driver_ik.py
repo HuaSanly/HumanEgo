@@ -1,20 +1,27 @@
 # -*- coding: utf-8 -*-
 """Driver emulator: SE(3) helpers, frame conversions and the IK round trip on the real scene
 (no rendering, no policy)."""
+from pathlib import Path
+
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation as R
 
 from conftest import robots_with_assets
 from humanego_sim.driver import T_to_p, p_to_T
-from humanego_sim.env import ServeBreadSim, load_config
+from humanego_sim.env import SIM_ROOT, ServeBreadSim, load_config
 
 _ENVS = {}
 
 
+def config_for(robot):
+    path = str(Path(SIM_ROOT) / "configs" / "serve_bread_brx.yaml") if robot == "brx20260825" else None
+    return load_config(path, {"robot": robot, "mode": "bimanual"})
+
+
 def env_for(robot):
     if robot not in _ENVS:
-        env = ServeBreadSim(load_config(None, {"robot": robot}), render=False)
+        env = ServeBreadSim(config_for(robot), render=False)
         env.reset(settle=0.0)
         _ENVS[robot] = env
     return _ENVS[robot]
@@ -65,7 +72,7 @@ def test_ik_round_trip(robot):
 @pytest.mark.parametrize("robot", robots_with_assets())
 def test_move_p_reaches_the_commanded_pose(robot):
     """Cartesian command in the camera frame -> physics -> measured pose (the servo path of the runner)."""
-    env = ServeBreadSim(load_config(None, {"robot": robot}), render=False)
+    env = ServeBreadSim(config_for(robot), render=False)
     env.reset(settle=0.1)
     arm = env.arms["right"]
     p0 = arm.get_p_in_cam()

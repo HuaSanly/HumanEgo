@@ -43,11 +43,14 @@ export class LiveEpisode {
       for (let i = 0; i < 4; i++) data.qpos[a + 3 + i] = q[i];
     }
     this.arms = {};
-    for (const s of this.sides) {
-      const arm = new SimArm(mj, model, data, s, spec.robot, spec.T_base_in_world[s], spec.T_base_in_cam[s], this.cc.tcp_offset || 0,
+    const modelSides = spec.robot.shared_body ? Object.keys(spec.robot.initial_joints) : this.sides;
+    for (const s of modelSides) {
+      const robot = spec.robot.shared_body ? { ...spec.robot, ...spec.robot.side_overrides[s] } : spec.robot;
+      const base = robot.shared_body ? 'right' : s;
+      const arm = new SimArm(mj, model, data, s, robot, spec.T_base_in_world[base], spec.T_base_in_cam[base], this.cc.tcp_offset || 0,
                             this.cc.tool_pitch_deg || 0);
-      arm.setJInstant(spec.robot.initial_joints[s], spec.robot.gripper_open);
-      this.arms[s] = arm;
+      arm.setJInstant(robot.initial_joints[s], robot.gripper_open);
+      if (this.sides.includes(s)) this.arms[s] = arm;
     }
     mj.mj_forward(model, data);
     this.phase = spec.scene_only ? 'preview' : 'settle';

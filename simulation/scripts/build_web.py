@@ -34,6 +34,7 @@ from humanego_sim.live_export import export_live  # noqa: E402
 from humanego_sim.profiles import PROFILES, add_profile_arg, load_tuned, profile_info  # noqa: E402
 from humanego_sim.robots import ROBOTS  # noqa: E402
 from humanego_sim.sampling import sample_scene  # noqa: E402
+from humanego_sim.scene import pick_cube_name, pick_cube_objects  # noqa: E402
 from humanego_sim import web_manifest  # noqa: E402
 from humanego_sim.web_export import export_model, export_rollout  # noqa: E402
 
@@ -66,7 +67,10 @@ def rollout_extras(env, log_dir, cfg):
     for side, objs in meta["perception"].items():
         for k, v in objs.items():
             roles = env.meta.get("object_roles")
-            body = roles[k][0] if roles else (f"bread_{side}" if k == "obj1" else "plate")
+            if roles:
+                body = pick_cube_name(side, roles[k]) if k == "obj2" else roles[k][0]
+            else:
+                body = f"bread_{side}" if k == "obj1" else "plate"
             if body in kpts:
                 continue
             Ts = np.array(v["T_obj_in_cam_static"])
@@ -155,8 +159,10 @@ def build_task_config(cfg, seed=0):
         json.dump(ro, f, separators=(",", ":"))
     if env.renderer is not None:
         env.renderer.close()
+    objects = (pick_cube_objects(cfg) if cfg["task"] == "pick_cube"
+               else {name: {"kind": obj["kind"]} for name, obj in env.meta["objects"].items()})
     return {"robot": cfg["robot"], "camera": cfg["camera"], "mode": cfg["mode"], "task": cfg["task"],
-            "model": key, "scene_only": preview, "objects": cfg["scene"]["objects"],
+            "model": key, "scene_only": preview, "objects": objects,
             "policy": cfg["policy"],
             "rollouts": [{"id": rid, "scene": ro["scene"], "per_side": ro["result"]["per_side"],
                           "success": ro["result"]["success"]}]}
@@ -220,7 +226,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--configs", default="trossen_wxai:realsense_d405:bimanual",
                     help="comma-separated robot:camera:mode[:n[:profile]]")
-    ap.add_argument("--config", help="pick_cube YAML: run its trained policy, or preview with scene_only=true")
+    ap.add_argument("--config", help="task YAML: record one episode, or preview with scene_only=true")
     ap.add_argument("--n", type=int, default=24)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--seed", type=int, default=2026)
@@ -241,8 +247,8 @@ def main(argv=None):
     built = []
     if args.config and not args.manifest_only:
         cfg = load_config(args.config, deep_update(overrides, {"profile": args.profile}))
-        if cfg.get("task") != "pick_cube":
-            ap.error("--config expects pick_cube.yaml; use --configs for serve_bread rollouts")
+        if cfg.get("task") not in ("pick_cube", "serve_bread"):
+            ap.error("--config expects a pick_cube or serve_bread task YAML")
         built.append(build_task_config(cfg, args.seed))
     elif not args.manifest_only:
         for spec in args.configs.split(","):

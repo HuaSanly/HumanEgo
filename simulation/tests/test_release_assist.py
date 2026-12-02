@@ -80,6 +80,7 @@ def physics():
                           obj_bodies={name: model.body(name).id for name in ("cube", "container")})
     env.body_T_world = lambda name: pose(data.xpos[model.body(name).id])
     env.object_pos = lambda name: data.xpos[model.body(name).id].copy()
+    env.obj_names = list(env.obj_bodies)
     env.obj_free_dadr = {"cube": 0}
     return env
 
@@ -120,6 +121,48 @@ def test_one_pad_or_contacts_with_other_objects_do_not_count(physics):
     mujoco.mj_forward(physics.m, physics.d)
     assert not assist._holding_cube()
     assert physics.d.ncon > 0
+
+
+def test_bimanual_release_checks_the_named_cube_contacts_and_geometry(physics):
+    env = physics
+    env.cfg = {"mode": "bimanual", "scene": {"objects": {
+        "container": PROPS["container"], "cube_right": PROPS["cube"],
+        "cube_left": {"size": [0.30, 0.034, 0.034]},
+    }}}
+    env.obj_bodies["cube_right"] = env.obj_bodies.pop("cube")
+    env.obj_bodies["cube_left"] = env.m.body("decoy").id
+    env.arms["left"] = env.arms["right"]
+    env.object_pos = lambda name: env.d.xpos[env.obj_bodies[name]].copy()
+    env.body_T_world = lambda name: pose(env.object_pos(name))
+    right, left = (ReleaseAssist(env, side, {"enabled": True}) for side in ("right", "left"))
+    assert right.cube_name == "cube_right" and left.cube_name == "cube_left"
+    assert right.blocking_reason() == ""
+    assert left.blocking_reason() == "not_holding_cube"
+    assert release_geometry(pose((0, 0, 0.08)), np.eye(4), left.props, 0.005, 0.08,
+                            cube_key=left.cube_name) == "outside_drop_region"
+    env.d.qpos[0], env.d.qpos[7] = 0.2, 0.0
+    mujoco.mj_forward(env.m, env.d)
+    assert not right._holding_cube() and left._holding_cube()
+
+
+def test_bimanual_pick_cube_evaluation_uses_each_cubes_pose_and_velocity():
+    names = ("container", "cube_right", "cube_left")
+    props = {"container": PROPS["container"], **{n: PROPS["cube"] for n in names[1:]}}
+    poses = {"container": pose(), "cube_right": pose(), "cube_left": pose((0.20, 0, 0))}
+    arms = {side: SimpleNamespace(gripper_cmd_closed=lambda: False) for side in ("right", "left")}
+    d = SimpleNamespace(qvel=np.r_[np.zeros(6), 0.2, np.zeros(5)])
+    runner = EpisodeRunner.__new__(EpisodeRunner)
+    runner.cfg = {"mode": "bimanual", "scene": {"objects": props}}
+    runner.env = SimpleNamespace(obj_names=names, arms=arms, d=d, body_T_world=poses.__getitem__,
+                                 object_pos=lambda n: poses[n][:3, 3],
+                                 obj_free_dadr={"cube_right": 0, "cube_left": 6})
+    runner.task = "pick_cube"
+    ctxs = {side: SideCtx(side, side == "left", SideObjects()) for side in arms}
+    for ctx in ctxs.values():
+        ctx.hand["has_ever_grasped"] = True
+    result = runner._evaluate_pick_cube(ctxs)
+    assert result["right"]["success"]
+    assert not result["left"]["inside_container"] and not result["left"]["settled"]
 
 
 @pytest.mark.parametrize("dof,reason", [(0, "moving_too_fast"), (3, "rotating_too_fast")])

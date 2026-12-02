@@ -95,7 +95,16 @@ class SimController:
         # ellipse of the perceived half length / width, to fit the hand's opening minus yaw_margin), at most
         # yaw_max_deg; closing then also waits for the orientation (arrive_rot_deg)
         self.ga_yaw = str(ga.get("yaw", "off"))
-        self.ga_orientation_world = ga.get("orientation_world_rpy_deg")
+        orientation = ga.get("orientation_world_rpy_deg")
+        self.ga_orientation_world = {}
+        if isinstance(orientation, dict):
+            self.ga_orientation_world = {s: R.from_euler("xyz", rpy, degrees=True).as_matrix()
+                                         for s, rpy in orientation.items() if rpy is not None}
+        elif orientation is not None:
+            right = R.from_euler("xyz", orientation, degrees=True).as_matrix()
+            # Reflect world Y and reverse tool X to preserve a right-handed EE frame.
+            left = np.diag([1, -1, 1]) @ right @ np.diag([-1, 1, 1])
+            self.ga_orientation_world = {"right": right, "left": left}
         self.ga_yaw_max = np.radians(float(ga.get("yaw_max_deg", 60.0)))
         self.ga_yaw_margin = float(ga.get("yaw_margin", 0.01))
         robot = getattr(next(iter(arms.values()), None), "robot", None)
@@ -237,8 +246,8 @@ class SimController:
         pw2 = c + s_a * a + s_w * w + s_u * up
         out = p_cam.copy()
         out[:3] = Tcw[:3, :3].T @ (pw2 - Tcw[:3, 3])
-        if self.ga_orientation_world is not None:
-            rotation = R.from_euler("xyz", self.ga_orientation_world, degrees=True).as_matrix()
+        rotation = self.ga_orientation_world.get(side)
+        if rotation is not None:
             out[3:] = R.from_matrix(Tcw[:3, :3].T @ rotation).as_rotvec()
         elif self.ga_yaw != "off":
             out[3:] = self._yaw_fix(g, out[3:])
@@ -322,7 +331,7 @@ class SimController:
             else:
                 timed_out = self.t - gs["t0"] > self.ga_timeout
             arrived = err < self.ga_tol
-            if arrived and (self.ga_yaw != "off" or self.ga_orientation_world is not None):
+            if arrived and (self.ga_yaw != "off" or side in self.ga_orientation_world):
                 arrived = (R.from_rotvec(gs["target"][3:]) * R.from_rotvec(actual[3:]).inv()).magnitude() < self.ga_rot_tol
             if arrived or timed_out:
                 gs.update(state="closing", t0=self.t)

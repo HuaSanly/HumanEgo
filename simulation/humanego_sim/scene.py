@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Collection, Dict, List, Optional, Tuple
 
 import mujoco
 import numpy as np
@@ -57,13 +57,15 @@ class RigGeometry:
     T_base_in_cam: Dict[str, np.ndarray]
 
 
-def rig_geometry(cfg: dict, sides: List[str]) -> RigGeometry:
+def rig_geometry(cfg: dict, sides: List[str], shared_body: bool = False) -> RigGeometry:
     """World poses of the camera and the arm bases from the real calibration.
 
     The arm bases are level (mounted on the table frame), so the world axes are
     the base axes; the camera pose follows from inv(T_base_in_cam)."""
     rig = cfg["rig"]
-    Tbc = {s: np.array(rig["T_base_in_cam"][s], dtype=np.float64) for s in ("right", "left")}
+    calibration = rig["T_base_in_cam"]
+    Tbc = {s: np.array(calibration["right" if shared_body else s], dtype=np.float64)
+           for s in ("right", "left")}
     T_cam_in_base = np.linalg.inv(Tbc["right"])            # camera in the right base frame
     # place the right base so that the camera ends up at (0, 0, cam_height)
     p_base_r = np.array([0.0, 0.0, rig["cam_height"]]) - T_cam_in_base[:3, 3]
@@ -82,14 +84,19 @@ def rig_geometry(cfg: dict, sides: List[str]) -> RigGeometry:
                             [0, -np.cos(pitch), -np.sin(pitch)]]
         T_cam[:3, 3] = view["position"]
         Tbc = {s: np.linalg.inv(T_cam) @ T_base[s] for s in T_base}
-    if rig.get("base_pose"):
+    if base_pose := rig.get("base_pose"):
         # Floor-mounted robots have an explicit world pose, independent of the
         # camera calibration used by the original table-mounted arms.
-        for side in sides:
-            pose = rig["base_pose"].get(side)
+        pose_sides = list(dict.fromkeys(["right", *sides])) if shared_body else sides
+        for side in pose_sides:
+            pose = base_pose.get(side)
+            if pose is None and shared_body and side == "left":
+                continue                   # use the same base as the right arm
+            if pose is None:
+                pose = base_pose.get("robot")
             if pose is None:
                 raise ValueError(f"rig.base_pose is missing {side}")
-            position = np.asarray(pose["position"], dtype=float)
+            position = np.asarray(pose.get("position"), dtype=float)
             angles = np.asarray(pose.get("rpy_deg", [0, 0, 0]), dtype=float)
             if position.shape != (3,) or angles.shape != (3,) or not np.isfinite(np.r_[position, angles]).all():
                 raise ValueError(f"rig.base_pose.{side} requires finite position and rpy_deg triples")
@@ -97,6 +104,11 @@ def rig_geometry(cfg: dict, sides: List[str]) -> RigGeometry:
             T_base[side][:3, :3] = R.from_euler("xyz", angles, degrees=True).as_matrix()
             T_base[side][:3, 3] = position
             Tbc[side] = np.linalg.inv(T_cam) @ T_base[side]
+            if shared_body and side == "left" and not np.allclose(T_base["left"], T_base["right"]):
+                raise ValueError("rig.base_pose.left must match the shared robot base pose")
+    if shared_body:
+        T_base["left"] = T_base["right"]
+        Tbc["left"] = Tbc["right"]
     return RigGeometry(T_cam_in_world=T_cam, T_base_in_world={s: T_base[s] for s in sides},
                        T_base_in_cam={s: Tbc[s] for s in sides})
 
@@ -129,6 +141,7 @@ def _spec_with_rel_paths(xml_rel: str) -> mujoco.MjSpec:
 
 def _load_robot_spec(robot: RobotSpec, phys: dict, head_pose: Optional[dict] = None) -> mujoco.MjSpec:
     child = _spec_with_rel_paths(robot.xml)
+    arms = robot.arms_in_model()
     if head_pose:
         if robot.name != "brx20260825":
             raise ValueError("rig.head_pose currently supports brx20260825")
@@ -164,7 +177,7 @@ def _load_robot_spec(robot: RobotSpec, phys: dict, head_pose: Optional[dict] = N
     # finger pads (silicone / rubber on all three hands): physics.pad_friction for every collision geom of
     # the finger bodies, at priority 0 so that a bread contact takes the larger friction of the two
     if phys.get("pad_friction") is not None:
-        for fb in robot.finger_bodies:
+        for fb in (body for arm in arms for body in arm.finger_bodies):
             for g in child.body(fb).find_all(mujoco.mjtObj.mjOBJ_GEOM):
                 if g.contype or g.conaffinity:
                     g.friction = [float(phys["pad_friction"]), g.friction[1], g.friction[2]]
@@ -177,7 +190,9 @@ def _load_robot_spec(robot: RobotSpec, phys: dict, head_pose: Optional[dict] = N
     # Menagerie ratios between joints
     kp_scale = float(robot.kp_scale if robot.kp_scale is not None else phys.get("arm_kp_scale", 1.0))
     kv_ratio = float(phys.get("arm_kv_ratio", 0.0))
-    arm_set = set(robot.arm_actuators)
+    arm_set = {actuator for arm in arms for actuator in arm.arm_actuators}
+    grippers = {arm.gripper_actuator: arm for arm in arms}
+    overrides = phys.get("robot_gripper", {})
     tune_gains = robot.kp_scale is None          # only the WidowX AI servos are re-tuned
     for a in child.actuators:
         if a.name in arm_set and tune_gains:
@@ -186,16 +201,18 @@ def _load_robot_spec(robot: RobotSpec, phys: dict, head_pose: Optional[dict] = N
             a.biasprm[1] = -kp
             a.biasprm[2] = -kv_ratio * kp
             a.forcerange = [a.forcerange[0] * 2.0, a.forcerange[1] * 2.0]
-        elif a.name == robot.gripper_actuator and (robot.gripper_force_param
-                                                    or robot.name in phys.get("robot_gripper", {})):
+        elif a.name in grippers:
+            arm = grippers[a.name]
+            if not arm.gripper_force_param and robot.name not in overrides:
+                continue
             # physics.gripper_force / gripper_kp_scale tune the Trossen (real rig); other robots use their
             # RobotSpec values unless physics.robot_gripper.<robot> overrides them
-            rg = phys.get("robot_gripper", {}).get(robot.name, {})
+            rg = overrides.get(robot.name, {})
             trossen = robot.name == "trossen_wxai"
-            f = float(phys.get("gripper_force", robot.gripper_force)) if trossen else float(rg.get("force", robot.gripper_force))
+            f = float(phys.get("gripper_force", arm.gripper_force) if trossen else rg.get("force", arm.gripper_force))
             a.forcerange = [-f, f]
             a.forcelimited = 1
-            gk = float(phys.get("gripper_kp_scale", 1.0)) if trossen else float(rg.get("kp_scale", robot.gripper_kp_scale))
+            gk = float(phys.get("gripper_kp_scale", 1.0) if trossen else rg.get("kp_scale", arm.gripper_kp_scale))
             if gk != 1.0:              # servo stiffness: how hard a closed-on-bread gripper squeezes
                 a.gainprm[0] *= gk
                 a.biasprm[1] *= gk
@@ -229,12 +246,14 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
     """Build the MJCF, write it under ASSETS/scenes/, and return (xml_path, meta)."""
     task = cfg.get("task", "serve_bread")
     pick_cube = task == "pick_cube"
-    mode = cfg.get("mode", "bimanual")
+    mode = cfg.get("mode", "single" if pick_cube else "bimanual")
     if mode not in robot.supported_modes:
         raise ValueError(f"{robot.label} supports modes {robot.supported_modes}, got {mode!r}")
     sides = ["right", "left"] if mode == "bimanual" else ["right"]
+    mounts = ["right"] if robot.shared_body else sides
+    pick_objects = pick_cube_objects(cfg, mode) if pick_cube else {}
     phys = cfg.get("physics", {})
-    geo = rig_geometry(cfg, sides)
+    geo = rig_geometry(cfg, sides, shared_body=robot.shared_body)
 
     spec = mujoco.MjSpec()
     spec.modelname = f"humanego_{task}_{robot.name}_{mode}"
@@ -426,10 +445,10 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
     cam_p = geo.T_cam_in_world[:3, 3]
     if cfg["rig"].get("arm_mount", True):
         rail_x = cam_p[0] + 0.02
-        rail_y = max(max(abs(geo.T_base_in_world[s][1, 3]) for s in sides) + 0.10, 0.42)
+        rail_y = max(max(abs(geo.T_base_in_world[s][1, 3]) for s in mounts) + 0.10, 0.42)
         rail_z = base_z - 0.035
         _add_box(rig, "rail", [0.02, rail_y, 0.02], [rail_x, 0.0, rail_z], material="frame_black")
-        for s in sides:
+        for s in mounts:
             by = float(geo.T_base_in_world[s][1, 3])
             _add_box(rig, f"bracket_{s}", [(base_x - rail_x) / 2 + 0.03, 0.045, 0.006],
                      [(base_x + rail_x) / 2, by, base_z - 0.006], material="frame_black")
@@ -480,7 +499,7 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
         cc.fovy = float(view.get("fovy", 40.0))
 
     # ---------------- arms ----------------
-    for s in sides:
+    for s in mounts:
         child = _load_robot_spec(robot, phys, cfg["rig"].get("head_pose"))
         child.option.impratio = spec.option.impratio      # the parent's options win; avoid the attach warning
         child.option.integrator = spec.option.integrator
@@ -495,7 +514,7 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
         # adhesion actuator that the driver switches on only while the gripper is closed.
         gain = 0.0 if soft or pick_cube else float(phys.get("finger_adhesion", 0.0))
         if gain > 0:
-            for fb in robot.finger_bodies:
+            for fb in (body for arm in robot.arms_in_model() for body in arm.finger_bodies):
                 act = spec.add_actuator()
                 act.name = f"{s}/adhesion_{fb}"
                 act.trntype = mujoco.mjtTrn.mjTRN_BODY
@@ -514,7 +533,7 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
                "solref": list(phys.get("bread_solref", [0.004, 1.0])),
                "solimp": list(phys.get("bread_solimp", [0.9, 0.95, 0.001, 0.5, 2.0])),
                "priority": int(phys.get("bread_priority", 1)), "solmix": float(phys.get("bread_solmix", 1.0))}
-    obj_meta = _add_pick_cube(spec, wb, sc["objects"], surface_z) if pick_cube else {}
+    obj_meta = _add_pick_cube(spec, wb, pick_objects, surface_z)
     for s, bd in breads.items():
         kind = bd["type"]
         x, y, yaw = bd["pose"]
@@ -639,6 +658,7 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
         os.replace(tmp, xml_path)                 # atomic: parallel workers never see a partial file
     meta = {
         "sides": sides,
+        "shared_body": robot.shared_body,
         "mode": mode,
         "robot": robot.name,
         "camera": cam.name,
@@ -652,9 +672,43 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
         "table_surface_z": surface_z,
     }
     if pick_cube:
-        meta["object_roles"] = {role: [n for n, obj in sc["objects"].items() if obj["role"] == role]
+        meta["object_roles"] = {role: [n for n, obj in pick_objects.items() if obj["role"] == role]
                                 for role in ("obj1", "obj2")}
     return xml_path, meta
+
+
+def pick_cube_objects(cfg: dict, mode: Optional[str] = None) -> dict:
+    """Resolve the shared container and the active cubes for a pick_cube scene.
+
+    Mode-specific definitions may override common objects. New side cubes
+    inherit the common cube's geometry when it is supplied as a template.
+    """
+    mode = mode or cfg.get("mode", "single")
+    scene = cfg["scene"]
+    common = scene.get("objects", {})
+    overrides = scene.get(mode, {}).get("objects", {})
+    cube_template = {k: v for k, v in common.get("cube", {}).items() if k != "side"}
+    objects = {name: {**common.get(name, cube_template if name.startswith("cube_") else {}),
+                      **overrides.get(name, {})}
+               for name in dict.fromkeys([*overrides, *common])}
+    if "container" not in objects:
+        raise ValueError("pick_cube requires a shared container")
+    active = {"container": objects["container"]}
+    for side in ("right", "left") if mode == "bimanual" else ("right",):
+        key = f"cube_{side}"
+        for name, obj in objects.items():
+            default_side = side if name == key or (mode == "single" and name == "cube") else None
+            if (name in ("cube", key) or obj.get("kind") == "cube") and obj.get("side", default_side) == side:
+                active["cube" if mode == "single" and name == "cube" else key] = obj
+                break
+        else:
+            raise ValueError(f"pick_cube {mode} requires a cube for the {side} arm")
+    return active
+
+
+def pick_cube_name(side: str, object_names: Collection[str]) -> str:
+    name = f"cube_{side}"
+    return name if name in object_names else "cube"
 
 
 def _add_pick_cube(spec, worldbody, objects: dict, surface_z: float = 0.0) -> dict:

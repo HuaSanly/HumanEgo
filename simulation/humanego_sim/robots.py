@@ -19,7 +19,7 @@ robot, which is exactly the hardware-agnostic contract of the released
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -70,6 +70,16 @@ class RobotSpec:
     fetch: Optional[dict] = None        # where to download the assets from (scripts/fetch_robots.py)
     supported_modes: tuple = ("single", "bimanual")
     setup_command: str = ""            # local model import, when not supplied by Menagerie
+    shared_body: bool = False          # both arms are part of a single MJCF
+    side_overrides: Dict[str, dict] = field(default_factory=dict)
+    ik_mode: str = "legacy"
+
+    def for_side(self, side: str) -> RobotSpec:
+        overrides = self.side_overrides.get(side)
+        return replace(self, **overrides) if overrides else self
+
+    def arms_in_model(self) -> tuple[RobotSpec, ...]:
+        return (self.for_side("right"), self.for_side("left")) if self.shared_body else (self,)
 
 
 # Real Trossen driver: T_new = T_raw @ C  with  X_new=Y_raw, Y_new=Z_raw, Z_new=X_raw
@@ -85,23 +95,34 @@ _SPREAD_Y = np.array([[0.0, -1.0, 0.0],
                       [1.0, 0.0, 0.0],
                       [0.0, 0.0, 1.0]])
 
+_BRX_RIGHT_JOINTS = [f"ArmR{i:02d}_Joint" for i in range(2, 9)]
+_BRX_LEFT_JOINTS = [f"ArmL{i:02d}_Joint" for i in range(2, 9)]
+_BRX_RIGHT_HOME = [0.15888500213623047, -0.2637901306152344, -0.5346384048461914,
+                   0.4110393524169922, -0.030679615234375, -0.4509903439453125, -0.8206797075195312]
+# URDF fit of the reflected client TCP, with 0.03 rad reserved at each joint limit.
+_BRX_LEFT_HOME = [-0.091220139728, 0.196412081733, 0.547817306563, -0.491219321189,
+                  0.054433651224, 0.49, 0.97]
+
 ROBOTS: Dict[str, RobotSpec] = {
     "brx20260825": RobotSpec(
-        name="brx20260825", label="BRX 20260825 (right arm)",
+        name="brx20260825", label="BRX 20260825",
         xml="robots/brx20260825/brx.xml", root_body="base_link",
-        arm_joints=[f"ArmR{i:02d}_Joint" for i in range(2, 9)],
-        arm_actuators=[f"ArmR{i:02d}_Joint" for i in range(2, 9)],
+        arm_joints=_BRX_RIGHT_JOINTS, arm_actuators=_BRX_RIGHT_JOINTS,
         gripper_actuator="gripper", gripper_open=0.0, gripper_closed=0.041,
         tool_site="tcp", R_tool_to_ee=np.eye(3),
-        # Bent-arm ready pose: TCP at (0.28, -0.08, 0.35) m in the upright
-        # BRX scene, retaining 20 cm above the raised table and a 45-degree tilt.
-        initial_joints={"right": [-0.2896, -1.06169, -0.5832, -0.49491, 0.08003, 0.31738, 0.08559]},
-        home_joints=[-0.2896, -1.06169, -0.5832, -0.49491, 0.08003, 0.31738, 0.08559],
+        initial_joints={"right": _BRX_RIGHT_HOME, "left": _BRX_LEFT_HOME},
+        home_joints=_BRX_RIGHT_HOME,
         finger_bodies=["JawBlock01_Link", "JawBlock02_Link"],
         gripper_joint="JawBlock01_Joint", gripper_joint_open=0.0, gripper_joint_closed=0.041,
         gripper_reset_qpos={"JawBlock01_Joint": 0.0, "JawBlock02_Joint": 0.0},
         gripper_force=35.0, gripper_force_param=True, max_opening=0.082,
-        kp_scale=1.0, reach=0.70, supported_modes=("single",),
+        kp_scale=1.0, reach=0.70, supported_modes=("single", "bimanual"),
+        shared_body=True, ik_mode="position_priority",
+        side_overrides={"left": dict(arm_joints=_BRX_LEFT_JOINTS, arm_actuators=_BRX_LEFT_JOINTS,
+                                     gripper_actuator="left_gripper", gripper_joint="JawBlock03_Joint",
+                                     gripper_reset_qpos={"JawBlock03_Joint": 0.0, "JawBlock04_Joint": 0.0},
+                                     finger_bodies=["JawBlock03_Link", "JawBlock04_Link"],
+                                     tool_site="left_tcp", home_joints=_BRX_LEFT_HOME)},
         setup_command="python simulation/scripts/import_brx.py --source ~/BRX20260825",
     ),
     "trossen_wxai": RobotSpec(

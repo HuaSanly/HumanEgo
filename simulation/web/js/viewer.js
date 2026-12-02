@@ -258,15 +258,19 @@ export class SimViewer {
     }
     // gripper finger meshes get their own material instance so they can glow when latched
     this.fingerMats = {};
+    const fingerSide = model.finger_bodies_by_side &&
+      new Map(Object.entries(model.finger_bodies_by_side).flatMap(([side, names]) => names.map(name => [name, side])));
     for (const b of bodies) {
       const m = b.name.match(/^(right|left)\//);
-      if (!m || !(model.finger_bodies || []).includes(b.name.slice(m[0].length))) continue;
+      const side = fingerSide ? fingerSide.get(b.name) :
+        m && (model.finger_bodies || []).includes(b.name.slice(m[0].length)) && m[1];
+      if (!side) continue;
       b.grp.traverse(o => {
         if (o.isMesh) {
           o.material = o.material.clone();
           o.material.emissive = new THREE.Color(0xc084fc);
           o.material.emissiveIntensity = 0;
-          (this.fingerMats[m[1]] ||= []).push(o.material);
+          (this.fingerMats[side] ||= []).push(o.material);
         }
       });
     }

@@ -132,6 +132,33 @@ def test_left_arm_sees_the_mirrored_world(perceived):
     np.testing.assert_allclose(pr[:2], env.cam_point(PLATE[0], Z_PLATE)[:2], atol=0.006)
 
 
+def test_pick_cube_splits_obj2_and_mirrors_both_roles(monkeypatch):
+    env = FakeEnv()
+    per = SimPerception(env, n_init_frames=1, depth_noise=False, split_key="obj2")
+    monkeypatch.setattr(per, "detect_masks", lambda: {
+        "obj1": env.masks["plate"],
+        "obj2": env.masks["bread_left"] | env.masks["bread_right"],
+    })
+    objects = per.estimate_objects(["right", "left"])
+    right, left = (objects[side].objs_meta for side in ("right", "left"))
+    np.testing.assert_allclose(left["obj1"]["kpts_3d"], right["obj1"]["kpts_3d"] * [-1, 1, 1])
+    anchor_uv = np.asarray(right["obj1"]["kpts_2d"])
+    np.testing.assert_allclose(left["obj1"]["kpts_2d"], anchor_uv * [-1, 1] + [env.W - 1, 0])
+    for side, meta in (("right", right), ("left", left)):
+        points = meta["obj2"]["kpts_3d"]
+        uv = np.asarray(meta["obj2"]["kpts_2d"])
+        assert len(points) >= 3
+        centre = env.cam_point(BREADS[f"bread_{side}"][0], Z_BREAD)
+        if side == "left":
+            centre[0] *= -1
+        np.testing.assert_allclose(points.mean(0), centre, atol=0.007)
+        if side == "left":
+            uv = uv * [-1, 1] + [env.W - 1, 0]
+        mask = env.masks[f"bread_{side}"]
+        pixels = np.rint(uv).astype(int)
+        assert np.all(mask[pixels[:, 1], pixels[:, 0]])
+
+
 def test_runner_bread_geometry_in_world(perceived):
     """runner._perceived_geometry: what the grasp skill knows (centre, long axis, extent, place height)."""
     runner = pytest.importorskip("humanego_sim.runner")

@@ -33,6 +33,18 @@ def _object_entry(env, n: str) -> dict:
     return out
 
 
+def _arm_spec(robot) -> dict:
+    return {
+        "arm_joints": robot.arm_joints, "arm_actuators": robot.arm_actuators,
+        "gripper_actuator": robot.gripper_actuator, "gripper_open": robot.gripper_open,
+        "gripper_closed": robot.gripper_closed, "gripper_joint": robot.gripper_joint,
+        "gripper_joint_open": robot.gripper_joint_open, "gripper_joint_closed": robot.gripper_joint_closed,
+        "gripper_reset_qpos": robot.gripper_reset_qpos, "finger_bodies": robot.finger_bodies,
+        "tool_site": robot.tool_site, "R_tool_to_ee": robot.R_tool_to_ee.round(7).ravel().tolist(),
+        "grip_sense": robot.grip_sense, "finger_gap_closed": robot.finger_gap_closed,
+    }
+
+
 def export_live(env, out_root: str, key: str) -> str:
     spec = mujoco.MjSpec.from_file(env.xml_path)
     spec.modelfiledir = ASSETS
@@ -79,18 +91,19 @@ def export_live(env, out_root: str, key: str) -> str:
     # everything the browser runner needs besides the MJCF
     r = env.robot
     flat = lambda T: [round(float(v), 7) for v in T.ravel()]
+    model_sides = ("right", "left") if r.shared_body else env.sides
+    robot_spec = dict(_arm_spec(r), name=r.name, home_joints=r.home_joints,
+                      initial_joints={s: list(env.initial_joints(s)) for s in model_sides})
+    if r.shared_body:
+        robot_spec["shared_body"] = True
+        robot_spec["side_overrides"] = {s: dict(_arm_spec(r.for_side(s)), home_joints=env.home_joints(s))
+                                       for s in model_sides}
     spec_json = {
         "key": key, "sides": env.sides, "mode": env.cfg.get("mode"),
         "task": env.cfg.get("task", "serve_bread"), "scene_only": bool(env.cfg.get("scene_only")),
         "object_roles": env.meta.get("object_roles"),
         "table_surface_z": env.meta.get("table_surface_z", 0.0),
-        "robot": {"name": r.name, "arm_joints": r.arm_joints, "arm_actuators": r.arm_actuators,
-                  "gripper_actuator": r.gripper_actuator, "gripper_open": r.gripper_open, "gripper_closed": r.gripper_closed,
-                  "tool_site": r.tool_site, "R_tool_to_ee": flat(r.R_tool_to_ee),
-                  "initial_joints": {s: list(env.initial_joints(s)) for s in env.sides}, "home_joints": r.home_joints,
-                  "gripper_joint": r.gripper_joint, "gripper_joint_open": r.gripper_joint_open,
-                  "gripper_joint_closed": r.gripper_joint_closed, "gripper_reset_qpos": r.gripper_reset_qpos,
-                  "finger_bodies": r.finger_bodies, "grip_sense": r.grip_sense, "finger_gap_closed": r.finger_gap_closed},
+        "robot": robot_spec,
         "T_base_in_world": {s: flat(env.arms[s].T_base_in_world) for s in env.sides},
         "T_base_in_cam": {s: flat(env.arms[s].T_base_in_cam) for s in env.sides},
         "T_cam_in_world": flat(env.T_cam_in_world),

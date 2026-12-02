@@ -1,7 +1,7 @@
-# Official serve_bread policy and production controller, using the fixed BRX right arm.
+# Official single-hand serve_bread policy on the centered bimanual BRX rig.
 base_config: serve_bread.yaml
 robot: brx20260825
-mode: single
+mode: bimanual
 profile: production
 perception:
   # Match the robot-free policy image when estimating object masks and depth.
@@ -18,6 +18,8 @@ rig:
   initial_joints:
     # Start nearer the bread while retaining the original policy EE orientation.
     right: [0.15826254010772717, -0.770960550044712, -0.6048556496443589, -0.04045925823579858, -0.8175053480795553, -0.37682518346250604, -0.998145366855705]
+    # Reflected TCP position with 0.03 rad of left wrist travel in reserve.
+    left: [-0.153168932094, 0.802226215131, 0.866902477777, -0.015433034465, 0.983318315492, 0.49, 0.97]
   arm_mount: false
   # Raise the external policy camera together with the table to retain the
   # original serve_bread camera-to-table calibration.
@@ -31,6 +33,10 @@ rig:
       look_at: [0.10, 0.10, 0.05]
       fovy: 48
 scene:
+  plate: [0.44, 0.0, 0.0]
+  bread:
+    right: {type: croissant, pose: [0.44, -0.23, 85.0], scale: 1.06}
+    left: {type: bun, pose: [0.44, 0.23, 95.0]}
   single:
     plate: [0.44, 0.07, 0.0]
     bread:

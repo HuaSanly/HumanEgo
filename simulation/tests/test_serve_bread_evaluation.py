@@ -17,7 +17,7 @@ def bread_inputs(tmp_path):
     from conftest import robot_available
     if not robot_available("brx20260825"):
         pytest.skip("BRX assets not imported")
-    cfg = load_config(str(Path(SIM_ROOT) / "configs/serve_bread_brx.yaml"))
+    cfg = load_config(str(Path(SIM_ROOT) / "configs/serve_bread_brx.yaml"), {"mode": "single"})
     checkpoint = tmp_path / "weights/latest.pt"
     checkpoint.parent.mkdir()
     checkpoint.write_bytes(b"test weights")

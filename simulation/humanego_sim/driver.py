@@ -156,11 +156,18 @@ class SimArm:
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, side: str, robot: RobotSpec,
                  T_base_in_world: np.ndarray, T_base_in_cam: np.ndarray,
-                 ik_damping: float = 0.02, ik_iters: int = 3, tcp_offset: float = 0.0, tool_pitch_deg: float = 0.0):
+                 ik_damping: float = 0.02, ik_iters: Optional[int] = None, tcp_offset: float = 0.0,
+                 tool_pitch_deg: float = 0.0, *, home_joints=None, initial_joints=None,
+                 ik_mode: Optional[str] = None):
         self.m, self.d = model, data
         self.side = side
+        robot = robot.for_side(side)
         self.robot = robot
-        self.prefix = f"{side}/"
+        self.prefix = "right/" if robot.shared_body else f"{side}/"
+        self.home_joints = home_joints if home_joints is not None else robot.home_joints
+        if self.home_joints is None:
+            self.home_joints = np.zeros(len(robot.arm_joints))
+        self.initial_joints = initial_joints if initial_joints is not None else robot.initial_joints.get(side)
         self.T_base_in_world = np.asarray(T_base_in_world, dtype=np.float64)
         self.T_world_in_base = np.linalg.inv(self.T_base_in_world)
         self._T_base_in_cam = np.asarray(T_base_in_cam, dtype=np.float64)
@@ -179,7 +186,10 @@ class SimArm:
             self.C = self.C @ Rx
         self.C_inv = np.linalg.inv(self.C)
         self.ik_damping = ik_damping
-        self.ik_iters = ik_iters
+        self.ik_mode = robot.ik_mode if ik_mode is None else ik_mode
+        if self.ik_mode not in ("legacy", "position_priority"):
+            raise ValueError(f"unknown control.ik_mode: {self.ik_mode!r}")
+        self.ik_iters = ik_iters if ik_iters is not None else (6 if self.ik_mode == "position_priority" else 3)
 
         self.jids = [model.joint(self.prefix + j).id for j in robot.arm_joints]
         self.qadr = np.array([model.jnt_qposadr[j] for j in self.jids])
@@ -296,7 +306,7 @@ class SimArm:
         if self._fix_rotation:
             T_raw[:3, :3] = self._T_raw_in_base()[:3, :3]
         # reachability check, like the driver's IK error
-        q_goal, err = self.ik(T_raw, self.q_cmd, iters=30)
+        _, err = self.ik(T_raw, self.q_cmd, iters=60 if self.ik_mode == "position_priority" else 30)
         if err > 0.01:
             self.ik_failures += 1
             return False
@@ -331,10 +341,11 @@ class SimArm:
         self.d.ctrl[self.aids] = self.q_cmd
 
     def go_home(self, duration: float = 3.0, blocking: bool = False):
-        self.move_j(self.robot.home_joints or np.zeros(len(self.qadr)), duration)
+        self.move_j(self.home_joints, duration)
 
     def go_initial(self, duration: float = 2.5, blocking: bool = False):
-        self.move_j(self.robot.initial_joints[self.side], duration)
+        initial = self.initial_joints if self.initial_joints is not None else self.robot.initial_joints[self.side]
+        self.move_j(initial, duration)
 
     def motion_done(self) -> bool:
         return not (self.jinterp.active or self.cinterp.active)
@@ -439,6 +450,8 @@ class SimArm:
     def ik(self, T_raw_target: np.ndarray, q0: np.ndarray, iters: Optional[int] = None,
            tol: float = 2e-4) -> Tuple[np.ndarray, float]:
         """Damped least squares on the tool site; returns (q, position error)."""
+        if self.ik_mode == "position_priority":
+            return self._ik_position_priority(self.T_base_in_world @ T_raw_target, q0, iters or self.ik_iters, tol)
         dk = self._dk
         q = np.array(q0, dtype=np.float64)
         T_w = self.T_base_in_world @ T_raw_target
@@ -472,6 +485,128 @@ class SimArm:
         mujoco.mj_kinematics(self.m, dk)
         err_p = float(np.linalg.norm(p_t - dk.site_xpos[self.sid]))
         return q, err_p
+
+    def _bounded_ik_step(self, q, solve):
+        """Re-solve with the remaining joints when a joint at its limit points outward."""
+        free = self.qhi > self.qlo
+        dq = np.zeros_like(q)
+        while np.any(free):
+            dq[free] = solve(free)
+            blocked = free & (((q <= self.qlo + 1e-9) & (dq < 0)) | ((q >= self.qhi - 1e-9) & (dq > 0)))
+            if not np.any(blocked):
+                break
+            dq[blocked] = 0.0
+            free[blocked] = False
+        size = np.linalg.norm(dq)
+        return dq * (0.3 / size) if size > 0.3 else dq
+
+    def _ik_position_priority(self, target, seed, iters, tol):
+        dk = self._dk
+        dk.qpos[:] = self.d.qpos
+        q0 = np.clip(seed, self.qlo, self.qhi)
+        p_t, R_t = target[:3, 3], target[:3, :3]
+        pos_scale, rot_scale, rot_weight = 0.005, 0.20, 0.25
+        weights = np.repeat([1 / pos_scale, rot_weight / rot_scale], 3)
+        seed_weight2 = 0.025 ** 2
+        damping2 = max(self.ik_damping, 1e-6) ** 2
+
+        def error(q):
+            dk.qpos[self.qadr] = q
+            mujoco.mj_kinematics(self.m, dk)
+            rotation = dk.site_xmat[self.sid].reshape(3, 3)
+            return np.r_[p_t - dk.site_xpos[self.sid], R.from_matrix(R_t @ rotation.T).as_rotvec()]
+
+        def jacobian():
+            mujoco.mj_comPos(self.m, dk)
+            mujoco.mj_jacSite(self.m, dk, self._jacp, self._jacr, self.sid)
+            return np.vstack((self._jacp[:, self.dadr], self._jacr[:, self.dadr]))
+
+        def weighted_cost(q, e):
+            weighted = weights * e
+            delta = q - q0
+            return weighted @ weighted + seed_weight2 * (delta @ delta)
+
+        def position_cost(q, e):
+            return e[:3] @ e[:3]
+
+        def advance(q, dq, e, cost):
+            current = cost(q, e)
+            if np.linalg.norm(dq) < 1e-9:
+                return q, e
+            for fraction in (1.0, 0.5, 0.25, 0.125):
+                trial = np.clip(q + fraction * dq, self.qlo, self.qhi)
+                trial_error = error(trial)
+                if cost(trial, trial_error) < current:
+                    return trial, trial_error
+            return q, e
+
+        q = q0
+        e0 = e = error(q)
+        for _ in range(iters):
+            if np.linalg.norm(e[:3]) < tol and np.linalg.norm(e[3:]) < 2e-3:
+                return q, float(np.linalg.norm(e[:3]))
+            J = weights[:, None] * jacobian()
+            residual = weights * e
+
+            def weighted_step(free):
+                Jf = J[:, free]
+                rhs = Jf.T @ residual + seed_weight2 * (q0 - q)[free]
+                # Increase damping toward nearby limits so other joints can
+                # take over before the wrist saturates.
+                clearance = np.where(rhs >= 0, (self.qhi - q)[free], (q - self.qlo)[free])
+                damping = damping2 + seed_weight2 + 0.001 / np.maximum(clearance, 1e-5)
+                return np.linalg.solve(Jf.T @ Jf + np.diag(damping), rhs)
+
+            trial, e = advance(q, self._bounded_ik_step(q, weighted_step), e, weighted_cost)
+            if trial is q:
+                break
+            q = trial
+
+        err_p = float(np.linalg.norm(e[:3]))
+        at_limit = np.any((q <= self.qlo + 1e-9) | (q >= self.qhi - 1e-9))
+        pos_fallback_tol = 0.004
+        if err_p <= pos_fallback_tol and not (at_limit and err_p > tol and np.linalg.norm(e[3:]) > 2e-3):
+            return q, err_p
+
+        # Fall back from the closer position. An orientation step must improve
+        # the actual TCP position even when clipping or nonlinear FK breaks the
+        # first-order position nullspace.
+        if position_cost(q0, e0) < position_cost(q, e):
+            q, e = q0, e0
+        for _ in range(iters):
+            if np.linalg.norm(e[:3]) < tol:
+                break
+            error(q)  # Restore the linearization point after a rejected trial or a seed restart.
+            J = jacobian()
+            Jp, Jr = J[:3] / pos_scale, J[3:] * (rot_weight / rot_scale)
+
+            def priority_step(free, orient=True):
+                u, s, vh = np.linalg.svd(Jp[:, free], full_matrices=True)
+                rank = np.count_nonzero(s > 1e-9)
+                coefficients = (u[:, :len(s)].T @ (e[:3] / pos_scale)) * s / (s**2 + damping2)
+                primary = vh[:len(s)].T @ coefficients
+                null = vh[rank:].T
+                if not orient or not null.size:
+                    return primary
+                Jn = Jr[:, free] @ null
+                residual = e[3:] * (rot_weight / rot_scale) - Jr[:, free] @ primary
+                secondary = null @ (Jn.T @ np.linalg.solve(Jn @ Jn.T + damping2 * np.eye(3), residual))
+                # Limit large nullspace moves so they leave room for the
+                # primary step within the joint-step budget.
+                secondary_limit = max(np.linalg.norm(primary), 0.3)
+                secondary_size = np.linalg.norm(secondary)
+                if secondary_size > secondary_limit:
+                    secondary *= secondary_limit / secondary_size
+                return primary + secondary
+
+            trial, trial_error = advance(q, self._bounded_ik_step(q, priority_step), e, position_cost)
+            if trial is q:
+                dq = self._bounded_ik_step(q, lambda free: priority_step(free, orient=False))
+                trial, trial_error = advance(q, dq, e, position_cost)
+                if trial is q:
+                    break
+            q, e = trial, trial_error
+        return q, float(np.linalg.norm(e[:3]))
 
     # ---------------------------------------------------------------- servo
     def update(self, t: float):

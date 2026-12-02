@@ -9,6 +9,7 @@ import yaml
 
 from humanego_sim.env import SIM_ROOT, ServeBreadSim, load_config
 from humanego_sim.live_export import export_live
+from humanego_sim.scene import pick_cube_objects
 from humanego_sim.scene_preview import record_scene
 from humanego_sim.web_export import export_model, export_rollout
 from humanego_sim import web_manifest, web_pack
@@ -34,7 +35,7 @@ def test_default_pick_cube_is_standalone_without_bread_settings(tmp_path):
     assert not any(key.startswith(("bread_", "plate_")) or key == "soft" for key in cube["physics"])
     assert not {"use_idle_done", "idle_time_limit", "idle_dist_threshold"} & cube["control"].keys()
     assert cube["scene"]["objects"]["container"]["shape"] == "rounded"
-    assert cube["scene"]["objects"]["cube"]["pose"] == [0.4, -0.2, 0.0]
+    assert cube["scene"]["objects"]["cube"]["pose"] == [0.4, -0.3, 0.0]
     assert 0 < cube["control"]["grasp_threshold"] < 1
     assert cube["control"]["forced_lift_height"] == 0.05
     assert cube["control"]["grasp_assist"]["orientation_world_rpy_deg"] == [180, 0, 180]
@@ -45,20 +46,35 @@ def test_default_pick_cube_is_standalone_without_bread_settings(tmp_path):
 
 @pytest.mark.parametrize("mode", ["single", "bimanual"])
 def test_reset_and_roles(mode):
-    env = ServeBreadSim(load_config(CONFIG, {"mode": mode}), render=False)
-    scene = {"container": [0.50, 0.06, 25], "cube": [0.42, -0.25, 40]}
+    cfg = load_config(CONFIG, {"mode": mode})
+    if mode == "bimanual":
+        cfg["scene"]["bimanual"] = {"objects": {
+            "cube_right": {"pose": [0.42, -0.25, 40]}, "cube_left": {"pose": [0.42, 0.30, -40]}}}
+    env = ServeBreadSim(cfg, render=False)
+    scene = dict(env.default_scene(), container=[0.50, 0.06, 25])
     env.reset(scene)
-    assert set(env.obj_names) == {"container", "cube"}
+    assert set(env.obj_names) == set(scene)
     assert not env.soft
     assert env.sides == (["right"] if mode == "single" else ["right", "left"])
     assert not any("adhesion" in (env.m.actuator(i).name or "") for i in range(env.m.nu))
     for name, pose in scene.items():
         np.testing.assert_allclose(env.object_pos(name)[:2], pose[:2], atol=0.002)
         assert abs(env.object_lowest_z(name)) < 0.002
-    masks = {"container": np.array([[255, 0]], dtype=np.uint8), "cube": np.array([[0, 255]], dtype=np.uint8)}
+    masks = {name: np.eye(len(scene), dtype=np.uint8)[i:i + 1] * 255 for i, name in enumerate(scene)}
     mapped = env.object_role_masks(masks)
     np.testing.assert_array_equal(mapped["obj1"], masks["container"])
-    np.testing.assert_array_equal(mapped["obj2"], masks["cube"])
+    np.testing.assert_array_equal(mapped["obj2"], np.bitwise_or.reduce([m for n, m in masks.items() if n != "container"]))
+
+
+def test_pick_cube_objects_also_accept_side_tags():
+    config = {"mode": "bimanual", "scene": {"objects": {
+        "container": {}, "red": {"kind": "cube", "side": "right"}, "blue": {"kind": "cube", "side": "left"},
+    }}}
+    assert list(pick_cube_objects(config)) == ["container", "cube_right", "cube_left"]
+    assert list(pick_cube_objects(config, "single")) == ["container", "cube_right"]
+    config["scene"]["objects"].pop("blue")
+    with pytest.raises(ValueError, match="cube for the left arm"):
+        pick_cube_objects(config)
 
 
 def test_cube_falls_into_open_container(env):

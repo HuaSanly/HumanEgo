@@ -7,7 +7,7 @@ At episode start (`estimate_objects_bimanual`) it runs exactly what
 robot, using the *released* modules of this repo:
 
     masks        ground-truth segmentation       (replaces DINO-SAM; same output)
-    split        connected components at split_x (shared_context: only obj1 is split)
+    split        connected components at split_x (shared_context: only split_key is split)
     keypoints    preprocess/KptsSelector          (20 equidistant contour points)
     3D lift      retained CamRS.lift3d_for_multi_frames over N noisy depth frames
     filtering    postprocess_kpts_3d              (MAD gate + DBSCAN, ported)
@@ -134,10 +134,11 @@ class SideObjects:
 
 class SimPerception:
     def __init__(self, env, obj_keys=("obj1", "obj2"), anchor_key="obj1", split_x_ratio=0.5,
-                 n_init_frames=10, depth_noise=True):
+                 n_init_frames=10, depth_noise=True, split_key: str = "obj1"):
         self.env = env
         self.obj_keys = list(obj_keys)
         self.anchor_key = anchor_key
+        self.split_key = split_key
         self.split_x_ratio = split_x_ratio
         self.n_init_frames = n_init_frames
         self.depth_noise = depth_noise
@@ -316,13 +317,14 @@ class SimPerception:
             ok3d, ok2d = {}, {}
             for k in self.obj_keys:
                 full = masks_full[k]
-                need_split = bimanual and ((not shared_context) or k == self.anchor_key)
+                need_split = bimanual and ((not shared_context) or k == self.split_key)
                 mask = split_mask_by_x(full, split_x)[side] if need_split else full
                 k3d, k2d = self._process_mask_to_3d(mask, depth_list, self.K)
                 k3d = postprocess_kpts_3d(k3d)
-                if is_flip and len(k3d) > 0:
-                    k3d = k3d.copy()
-                    k3d[:, 0] = -k3d[:, 0]
+                if is_flip:
+                    if len(k3d):
+                        k3d = k3d.copy()
+                        k3d[:, 0] = -k3d[:, 0]
                     k2d = [(self.W - 1 - u, v) for u, v in k2d]
                 ok3d[k], ok2d[k] = k3d, k2d
             meta, T_anchor = self._build_side_objs_meta(ok3d, ok2d)

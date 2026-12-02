@@ -1,18 +1,24 @@
-# BRX 躯干保持竖直，整机固定在地面，仅右臂和右夹爪参与原 pick_cube 任务。
+# BRX 双臂共用居中的底座和容器，左臂使用水平镜像的右手策略。
 base_config: pick_cube.yaml
 robot: brx20260825
-mode: single
+mode: bimanual
+perception:
+  hide_robot: true
 rig:
   base_pose:
     right:
-      # 保留首次 BRX 场景的底盘位置，朝世界 +X 正前方，不通过移动机器人适配任务。
-      position: [-0.14639, 0.32001, -0.32104]
+      position: [0.0, 0.0, -0.32104]
       rpy_deg: [0, 0, 0]
+  head_pose:
+    pan_deg: 0.0
+    tilt_deg: 57.0
+  camera_pose:
+    # 桌面比训练场景高 0.05 m，相机同步抬升。
+    position: [0.0, 0.0, 0.5848300427214294]
   arm_mount: false
   table:
-    # 桌面高 0.91 m，比上一布局再升高 5 cm；地面及机器人底座不动。
-    height: 0.91
-    x_min: 0.19
+    height: 0.81
+    x_min: 0.29
   view_cameras:
     front_view:
       position: [0.88, -1.85, 0.95]
@@ -23,7 +29,8 @@ physics:
     brx20260825:
       force: 35.0
 control:
-  safe_z_min: 0.45
+  safe_z_min: 0.35104
+  bimanual_start_delay: 6.0
   grasp_assist:
     duration_smooth_param: 3.0
     close_hold_min: 0.45
@@ -37,13 +44,21 @@ control:
     home_time: 1.6
     timeout: 5.0
 scene:
+  # 公用物体参数与单臂评测的起始位姿。
   objects:
     cube:
-      # 相对上一布局前移 6 cm（+X）、左移 2 cm（+Y），保持在待机夹爪侧方。
-      pose: [0.34, -0.14, 0.0]
+      pose: [0.36, -0.27, 0.0]
     container:
-      # 随升高的桌面调整位置，保持投放姿态可达及外置策略相机完整取景。
-      pose: [0.46, 0.20, 0.0]
+      pose: [0.44, 0.0, 0.0]
       size: [0.1515524680683616, 0.22978338074932372, 0.09647649800453617]
+  single:
+    objects:
+      container: {}
+      cube: {}
+  bimanual:
+    objects:
+      container: {}
+      cube_right: {pose: [0.36, -0.27, 0.0]}
+      cube_left: {pose: [0.36, 0.27, 0.0]}
 evaluation:
   sampling: eval_pick_cube_brx.yaml

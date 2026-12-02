@@ -148,8 +148,8 @@ def export_model(env, out_root: str, key: str) -> Dict:
         shutil.copy(tsrc, os.path.join(tex_dir, "trossen_BaseColor.png"))
 
     tool_sites = {}
-    for s in env.sides:
-        sid = m.site(f"{s}/{env.robot.tool_site}").id
+    for s, arm in env.arms.items():
+        sid = arm.sid
         tool_sites[s] = {"body": int(m.site_bodyid[sid]), "pos": _r(m.site_pos[sid]), "quat": _r(m.site_quat[sid])}
     # soft breads: textured GLB deformed in the browser by the same trilinear grid as the flex
     soft = {}
@@ -168,6 +168,11 @@ def export_model(env, out_root: str, key: str) -> Dict:
         "soft": soft, "frame_layout": layout,
         "finger_bodies": list(env.robot.finger_bodies),
     }
+    if env.robot.shared_body:
+        model["finger_bodies_by_side"] = {s: [arm.prefix + name for name in arm.robot.finger_bodies]
+                                         for s, arm in env.arms.items()}
+    if "object_roles" in env.meta:
+        model["object_roles"] = env.meta["object_roles"]
     p = os.path.join(out_root, "data", "models", f"{key}.json")
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, "w") as f:

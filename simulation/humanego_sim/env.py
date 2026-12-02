@@ -24,7 +24,7 @@ from .cameras import CameraSpec, get_camera
 from .driver import SimArm, T_from
 from .robots import RobotSpec, get_robot
 from .softbody import PlasticSet, SoftBody
-from .scene import G_ROBOT, build_scene, yaw_quat
+from .scene import G_ROBOT, build_scene, pick_cube_objects, yaw_quat
 
 SIM_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_ROOT = os.path.dirname(SIM_ROOT)
@@ -121,12 +121,16 @@ class ServeBreadSim:
     # ------------------------------------------------------------------ arms
     def _init_arms(self):
         self.arms: Dict[str, SimArm] = {}
+        control = self.cfg.get("control", {})
         for s in self.sides:
             self.arms[s] = SimArm(self.m, self.d, s, self.robot,
                                   np.array(self.meta["T_base_in_world"][s]),
                                   np.array(self.meta["T_base_in_cam"][s]),
-                                  tcp_offset=float(self.cfg.get("control", {}).get("tcp_offset", 0.0)),
-                                  tool_pitch_deg=float(self.cfg.get("control", {}).get("tool_pitch_deg", 0.0)))
+                                  tcp_offset=float(control.get("tcp_offset", 0.0)),
+                                  tool_pitch_deg=float(control.get("tool_pitch_deg", 0.0)),
+                                  home_joints=self.home_joints(s),
+                                  initial_joints=self.initial_joints(s),
+                                  ik_mode=control.get("ik_mode"))
 
     # ----------------------------------------------------------------- reset
     def reset(self, scene: Optional[dict] = None, settle: float = 0.4, arm_q: Optional[dict] = None):
@@ -146,7 +150,19 @@ class ServeBreadSim:
             self.set_object_pose(name, *pose)
         for s, arm in self.arms.items():
             q = (arm_q or {}).get(s, self.initial_joints(s))
-            arm.set_j_instant(q, gripper=self.robot.gripper_open)
+            arm.set_j_instant(q, gripper=arm.robot.gripper_open)
+        if self.robot.shared_body and "left" not in self.arms:
+            left = self.robot.for_side("left")
+            q = self.initial_joints("left")
+            positions = dict(zip(left.arm_joints, q, strict=True))
+            positions.update(left.gripper_reset_qpos)
+            for name, value in positions.items():
+                joint = self.m.joint("right/" + name).id
+                self.d.qpos[self.m.jnt_qposadr[joint]] = value
+                self.d.qvel[self.m.jnt_dofadr[joint]] = 0.0
+            actuators = [self.m.actuator("right/" + name).id for name in left.arm_actuators]
+            self.d.ctrl[actuators] = q
+            self.d.ctrl[self.m.actuator("right/" + left.gripper_actuator).id] = left.gripper_open
         mujoco.mj_forward(self.m, self.d)
         # let objects settle under gravity with the arms holding position
         n = int(settle / self.dt)
@@ -168,10 +184,19 @@ class ServeBreadSim:
             return [a * b for a, b in zip(r.mirror_sign, r.initial_joints["right"])]
         return r.initial_joints[side]
 
+    def home_joints(self, side: str):
+        """An explicit scene start also defines home unless a scene home is supplied."""
+        rig = self.cfg["rig"]
+        for field in ("home_joints", "initial_joints"):
+            configured = rig.get(field, {}).get(side)
+            if configured is not None:
+                return configured
+        return self.robot.for_side(side).home_joints
+
     def default_scene(self) -> dict:
         sc = self.cfg["scene"]
         if self.cfg.get("task") == "pick_cube":
-            return {name: list(obj["pose"]) for name, obj in sc["objects"].items()}
+            return {name: list(obj["pose"]) for name, obj in pick_cube_objects(self.cfg).items()}
         if self.cfg.get("mode") == "single":
             return {"plate": list(sc["single"]["plate"]), "bread_right": list(sc["single"]["bread"]["pose"])}
         out = {"plate": list(sc["plate"])}

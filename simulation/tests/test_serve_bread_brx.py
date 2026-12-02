@@ -1,4 +1,4 @@
-"""BRX serves the unchanged bread layout; raised tables keep task semantics."""
+"""Centered BRX bread layouts, two-arm reachability, and legacy single-mode tasks."""
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,19 +20,24 @@ def test_brx_preserves_the_production_task_and_camera_view():
     original = load_config(None, {"mode": "single"})
     cfg = load_config(CONFIG)
     assert cfg["task"] == "serve_bread" and cfg["robot"] == "brx20260825"
-    assert cfg["mode"] == "single" and cfg["profile"] == "production"
+    assert cfg["mode"] == "bimanual" and cfg["profile"] == "production"
     for key in ("physics", "policy", "camera"):
         assert cfg[key] == original[key]
     assert cfg["perception"] == dict(original["perception"], hide_robot=True)
     for key in ("type", "scale"):
         assert cfg["scene"]["single"]["bread"][key] == original["scene"]["single"]["bread"][key]
+    assert cfg["scene"]["plate"] == [0.44, 0.0, 0.0]
+    assert cfg["scene"]["bread"]["right"] == {"type": "croissant", "pose": [0.44, -0.23, 85.0], "scale": 1.06}
+    assert cfg["scene"]["bread"]["left"] == {"type": "bun", "pose": [0.44, 0.23, 95.0]}
     for key, value in original["control"].items():
         if key != "safe_z_min":
             assert cfg["control"][key] == value, key
     for name in ("grasp_assist", "release_assist", "withdrawal"):
         assert not cfg["control"][name]["enabled"]
     old = rig_geometry(original, ["right"])
-    new = rig_geometry(cfg, ["right"])
+    new = rig_geometry(cfg, ["right", "left"], shared_body=True)
+    np.testing.assert_allclose(new.T_base_in_world["right"][:3, 3], [0, 0, -0.32104])
+    np.testing.assert_array_equal(new.T_base_in_world["left"], new.T_base_in_world["right"])
     np.testing.assert_allclose(new.T_base_in_world["right"][:3, :3], np.eye(3))
     np.testing.assert_allclose(new.T_cam_in_world[:3, :3], old.T_cam_in_world[:3, :3])
     rise = table_surface_z(cfg) - table_surface_z(original)
@@ -64,31 +69,49 @@ def brx_env():
     return env
 
 
-def test_front_layout_is_settled_and_grasp_pose_is_reachable(brx_env):
+def test_front_layout_is_settled_and_grasp_and_place_poses_are_reachable(brx_env):
     env = brx_env
-    assert env.sides == ["right"] and len(env.arms["right"].qadr) == 7
-    arm = env.arms["right"]
-    np.testing.assert_allclose(arm.get_j(), env.cfg["rig"]["initial_joints"]["right"], atol=1e-4)
+    assert env.sides == ["right", "left"]
+    for side, arm in env.arms.items():
+        assert len(arm.qadr) == 7
+        np.testing.assert_allclose(arm.get_j(), env.initial_joints(side), atol=1e-4)
+        np.testing.assert_allclose(arm.home_joints, env.initial_joints(side))
+        ready = arm.T_base_in_world @ arm.get_T_ee_in_base()
+        assert ready[2, 3] - env.meta["table_surface_z"] == pytest.approx(0.139514, abs=0.001)
     for contact in env.d.contact[:env.d.ncon]:
         bodies = [env.m.body(int(env.m.geom_bodyid[g])).name for g in contact.geom]
         if any(name.startswith("right/") for name in bodies):
             assert contact.dist > -0.001, bodies
     for name in env.obj_names:
-        seed = arm.get_j()
         low = env.object_lowest_z(name) if name in env.soft else env.object_pos(name)[2]
         assert abs(low - env.meta["table_surface_z"]) < 0.002
         np.testing.assert_allclose(env.object_pos(name)[:2], env.default_scene()[name][:2], atol=0.002)
-        assert env.object_pos(name)[0] > arm.T_base_in_world[0, 3] + 0.25
-        if name == "bread_right":
-            for clearance in (0.035, 0.12):
-                target = np.eye(4)
-                target[:3, :3] = Rotation.from_euler("xyz", [125, 15, 180], degrees=True).as_matrix()
-                target[:3, 3] = [*env.object_pos(name)[:2], env.meta["table_surface_z"] + clearance]
-                q, error = arm.ik(arm.T_world_in_base @ target, seed, iters=500)
-                assert error < 0.002, (name, clearance, error)
-                actual = arm.T_base_in_world @ arm.fk_raw(q)
-                assert Rotation.from_matrix(target[:3, :3] @ actual[:3, :3].T).magnitude() < 0.01
-                seed = q
+    surface = env.meta["table_surface_z"]
+    right_rotation = Rotation.from_euler("xyz", [135, 20, 180], degrees=True).as_matrix()
+    for side, arm in env.arms.items():
+        rotation = (right_rotation if side == "right" else
+                    np.diag([1, -1, 1]) @ right_rotation @ np.diag([-1, 1, 1]))
+        name = f"bread_{side}"
+        height = env.meta["objects"][name]["extents"][2]
+        seed = arm.get_j()
+        for xyz in ([*env.default_scene()[name][:2], surface + 0.0008 + height / 2],
+                    [*env.default_scene()["plate"][:2], surface + 0.04]):
+            target = np.eye(4)
+            target[:3, :3], target[:3, 3] = rotation, xyz
+            seed, error = arm.ik(arm.T_world_in_base @ target, seed, iters=60)
+            actual = arm.T_base_in_world @ arm.fk_raw(seed)
+            assert error < 0.0005
+            assert Rotation.from_matrix(rotation @ actual[:3, :3].T).magnitude() < 0.005
+            assert np.min(np.minimum(seed - arm.qlo, arm.qhi - seed)) > 0.03
+
+
+def test_brx_single_uses_original_single_layout(brx_env):
+    env = ServeBreadSim(load_config(CONFIG, {"mode": "single"}), render=False)
+    env.reset(settle=0)
+    assert list(env.arms) == ["right"]
+    assert set(env.obj_names) == {"bread_right", "plate"}
+    assert env.default_scene() == {"plate": [0.44, 0.07, 0.0], "bread_right": [0.44, -0.17, 85.0]}
+    assert env.m.actuator("right/left_gripper").id >= 0
 
 
 def test_ready_hand_keeps_policy_orientation_and_starts_nearer_the_bread(brx_env):
@@ -109,6 +132,7 @@ def test_perception_sees_bread_behind_the_brx_trunk(brx_env):
 
     # Keep the original occlusion regression independent of the active layout.
     cfg = load_config(CONFIG, {
+        "mode": "single",
         "rig": {"base_pose": {"right": {"position": [0.01361, -0.20, -0.32104], "rpy_deg": [0, 0, 0]}},
                 "initial_joints": {"right": [0.213166, -0.515777, -0.627511, 0.035342,
                                              -0.619906, -0.287492, -0.916412]},
@@ -134,7 +158,7 @@ def test_perception_sees_bread_behind_the_brx_trunk(brx_env):
         env.renderer.close()
 
 
-def test_head_faces_forward_and_sees_the_front_layout(brx_env):
+def test_head_and_policy_cameras_frame_both_breads_and_plate(brx_env):
     env = brx_env
     camera = env.m.camera("right/head_view").id
     rotation = env.d.cam_xmat[camera].reshape(3, 3)
@@ -160,6 +184,11 @@ def test_head_faces_forward_and_sees_the_front_layout(brx_env):
         assert np.all(points[:, 2] > 0)
         pixels = points[:, :2] / points[:, 2:] * focal + [env.W / 2, env.H / 2]
         assert np.all(pixels > 5) and np.all(pixels < [env.W - 5, env.H - 5])
+        policy_points = (world - env.T_cam_in_world[:3, 3]) @ env.T_cam_in_world[:3, :3]
+        assert np.all(policy_points[:, 2] > 0)
+        projected = policy_points @ env.K.T
+        uv = projected[:, :2] / projected[:, 2:]
+        assert np.all(uv > 20) and np.all(uv < [env.W - 20, env.H - 20])
 
 
 @pytest.mark.parametrize("surface", [0.0, 0.20, -0.10])

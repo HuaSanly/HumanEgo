@@ -23,7 +23,7 @@ def policy():
 
 
 @pytest.mark.parametrize("profile", ["production", "tuned"])
-@pytest.mark.parametrize("robot", robots_with_assets())
+@pytest.mark.parametrize("robot", robots_with_assets(shared_body=False))
 def test_five_second_episode(robot, profile, policy):
     from humanego_sim.env import ServeBreadSim, load_config
     from humanego_sim.runner import EpisodeRunner
@@ -51,7 +51,7 @@ def test_brx_serve_bread_executes_policy_targets_without_ik_stalling(policy):
 
     pol, dev = policy
     cfg = load_config(os.path.join(SIM_ROOT, "configs", "serve_bread_brx.yaml"),
-                      {"control": {"max_episode_time": 5.0}})
+                      {"mode": "single", "control": {"max_episode_time": 5.0}})
     try:
         env = ServeBreadSim(cfg)
     except Exception as e:

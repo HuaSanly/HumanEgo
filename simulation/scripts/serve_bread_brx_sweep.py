@@ -32,7 +32,7 @@ def main():
         parser.error("duration must be finite and positive")
     cv2.setNumThreads(1)
     torch.set_num_threads(1)
-    cfg = load_config(args.config, {"control": {"max_episode_time": args.duration}})
+    cfg = load_config(args.config, {"mode": "single", "control": {"max_episode_time": args.duration}})
     if cfg["task"] != "serve_bread" or cfg["mode"] != "single" or cfg["physics"]["bread_model"] != "soft":
         parser.error("the contact probe requires single-arm serve_bread with soft bread")
     if any(index not in range(9) for index in args.indices) or len(set(args.indices)) != len(args.indices):

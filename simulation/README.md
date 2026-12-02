@@ -178,103 +178,42 @@ replay, not browser ONNX Live inference.
 For geometry inspection only, add `--set scene_only=true --duration 5`; it skips
 the policy. Physics-only previews can also be built with
 `build_web.py --config simulation/configs/pick_cube.yaml --set scene_only=true`.
-Those retain the **Live physics** prop editor and may use either arm mode.
+Those retain the **Live physics** prop editor. Bimanual pick-cube scenes specify one cube per arm.
 
-## BRX whole-body robot, right-arm pick_cube
+## BRX 20260825 whole-body robot
 
-`configs/pick_cube_brx.yaml` adds the BRX 20260825 robot to the existing task.
-Its base stays at its original position facing forward, with an upright torso;
-the head, wheels and left arm are fixed. Only the seven right-arm
-joints and coupled right gripper move. It inherits the original pick_cube
-checkpoint, policy camera, prop footprints, perception and grasp/release assistance.
-The table is 0.91 m high and the two props are repositioned to suit the right arm;
-the container is about 36 cm from the cube centre, with its original real-scene
-reconstruction height restored to about 9.65 cm. The robot stays fixed and its
-head looks down at the task. The right arm starts bent with the gripper angled
-about 45 degrees from vertical and the TCP 20 cm above the tabletop; the cube
-is about 8.5 cm to the side of the TCP in the tabletop plane. `right/head_view` is a real camera attached to the
-centre eye; use `--camera_view right/head_view --video` to record that view.
-BRX also checks clearance before opening and validates the return sweep, with
-faster grasp approach and return timing. See the BRX document for its measured
-withdrawal checks and the distinction between placement and complete-task success.
+The dedicated `configs/pick_cube_brx.yaml` and `configs/serve_bread_brx.yaml`
+scenes default to bimanual mode. A single centered body sits at
+`[0, 0, -0.32104]` with both arms and grippers movable. `--mode single`
+uses the right-arm scene and parks the left arm. Re-run the importer on
+`my_ubuntu` so its local `brx.xml` has the left arm, jaws, and TCP.
 
-```bash
-conda activate GlassEgo  # or another environment with simulation/requirements.txt
-python simulation/scripts/import_brx.py --source /home/huasan/BRX20260825
+Pick cube starts from the client's right-arm home and its mirrored left-arm
+position. The 0.81 m table holds two cubes and a shared center container.
+Serve bread uses its scene-specific ready poses and retains the 1.01 m table
+with a shared center plate, a right croissant, and a left bun. Both tasks
+preserve their policy camera-to-table calibration and use `right/head_view`
+for the head-camera preview.
 
-# Inspect physics without loading policy weights.
-python simulation/scripts/run_episode.py --config simulation/configs/pick_cube_brx.yaml \
-  --set scene_only=true --viewer --duration 5
-
-# Run the original trained policy, with the existing native viewer / realtime support.
-python simulation/scripts/run_episode.py --config simulation/configs/pick_cube_brx.yaml --viewer
-python simulation/scripts/run_episode.py --config simulation/configs/pick_cube_brx.yaml \
-  --seed 0 --video --out brx_pick_cube
-
-python -m pytest simulation/tests/test_brx_scene.py -q
-```
-
-The import preserves the source URDF and copies its meshes to local, ignored
-assets. Repeat it after changing the import script; other machines need their
-own copy of the BRX export. `--robot brx20260825` alone does not supply its floor
-pose: use the dedicated config. Bimanual mode is deliberately rejected so the
-whole robot cannot accidentally be instantiated twice. See
-[`docs/brx20260825.md`](docs/brx20260825.md) for geometry, physics assumptions,
-web export and validation details.
-
-## BRX right-arm serve_bread
-
-`configs/serve_bread_brx.yaml` inherits `serve_bread.yaml` and replaces the
-Trossen arms with one fixed BRX whole-body robot, operating its right arm.
-The task remains `serve_bread`; bread/plate sizes, soft-body physics, perception
-and the official checkpoint are inherited. Both props are in front of BRX:
-bread `[0.46, -0.17, 95]`, plate `[0.65, -0.20, 0]` (x/y metres, yaw degrees).
-The plate is centred in front of the chest, with space ahead of the bread.
-`perception.hide_robot: true` hides the robot in object segmentation and depth,
-matching the existing robot-free policy RGB image. This avoids BRX torso/arm
-occlusion during object initialization; physical contacts and preview views remain active.
-The default production controller retains the existing grasp threshold, latch,
-automatic lift and idle-done behavior. The tuned grasp skill, our geometric
-release assistance and guarded withdrawal are disabled. Normal done handling
-still opens the gripper and returns home, as in the original serve_bread loop.
-
-The tabletop is 0.96 m above the floor. The external policy camera rises by
-the same 20 cm, retaining the original camera-to-table geometry. BRX stays
-upright at its original floor height, with base `[0.01361, -0.20, -0.32104]`.
-The head faces forward (`pan_deg: 0`) and down (`tilt_deg: 57`). Scene-local
-`rig.initial_joints` matches the original Trossen starting EE pose in the policy
-camera frame; the native pick_cube ready pose starts too far to the right and
-near wrist limits in this layout. The rear table edge is moved forward to
-clear the robot. The
-base-relative safety floor is 0.50 m, about 21 mm below the tabletop. The head
-camera remains a preview camera; policy observations use the inherited D405.
+The released right-hand policy drives both arms with HumanEgo's horizontal
+mirroring on the left. Pick cube shares the container anchor and splits the
+cubes. Serve bread splits the bread anchors and shares the plate. Both BRX
+configs use position-priority IK and hide the robot in policy perception.
 
 ```bash
-conda activate GlassEgo
-# Import the robot if its local assets are missing.
+conda activate humanego
 python simulation/scripts/import_brx.py --source ~/BRX20260825
-# Download the official checkpoint if checkpoints/serve_bread is missing.
-huggingface-cli download Leo-TX/HumanEgo --include "serve_bread/*" --local-dir ./checkpoints
 
+conda activate humanego-inference
+python simulation/scripts/run_episode.py --config simulation/configs/pick_cube_brx.yaml \
+  --camera_view right/head_view --video --out brx_pick_cube
 python simulation/scripts/run_episode.py --config simulation/configs/serve_bread_brx.yaml --viewer
-python simulation/scripts/run_episode.py --config simulation/configs/serve_bread_brx.yaml \
-  --seed 0 --video --out serve_bread_brx_s0
-
-python -m pytest simulation/tests/test_serve_bread_brx.py -q
-
-# Nine positions, identical environment/policy noise, measured finger contacts.
-python simulation/scripts/serve_bread_brx_sweep.py --duration 25 \
-  --out simulation/runs/serve_bread_brx_positions_01
+python simulation/scripts/run_episode.py --config simulation/configs/serve_bread_brx.yaml --mode single
 ```
 
-With the matched ready pose, all nine development positions produced sustained
-two-pad lifts in 25 s (12.7–33.7 cm maximum lift), with no grasp/release assistance.
-None completed placement in that window; the default 40 s CLI run also timed out
-holding the bread. Matching the initial policy observation fixes the grasping
-failure, but transport/placement still encounters IK rejections. These are fixed
-positions and one noise seed, not a general success-rate estimate. See
-[`docs/serve_bread_brx.md`](docs/serve_bread_brx.md) for the position table,
-paired ready-pose/Trossen controls, criteria and recordings.
+See [BRX simulation](docs/brx20260825.md) for geometry and browser export,
+and [BRX serve bread](docs/serve_bread_brx.md) for the earlier single-arm
+measurements and their evaluation protocol.
 
 ## Results
 
@@ -284,7 +223,7 @@ The same frozen, resumable evaluator also supports single-arm soft-bread tasks:
 
 ```bash
 python simulation/scripts/evaluate.py --config simulation/configs/serve_bread_brx.yaml \
-  --n 50 --scene-seed 7777 --policy-seeds 0 1 2 --workers 1 --out serve_bread_brx_eval_150
+  --mode single --n 50 --scene-seed 7777 --policy-seeds 0 1 2 --workers 1 --out serve_bread_brx_eval_150
 python simulation/scripts/evaluate.py --out serve_bread_brx_eval_150 --resume --workers 1
 python simulation/scripts/evaluate.py --out serve_bread_brx_eval_150 --report-only
 ```

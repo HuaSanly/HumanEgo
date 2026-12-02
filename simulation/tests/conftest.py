@@ -30,10 +30,11 @@ def robot_available(name: str) -> bool:
     return os.path.exists(os.path.join(ASSETS, ROBOTS[name].xml))
 
 
-def robots_with_assets(mode="bimanual"):
+def robots_with_assets(mode="bimanual", *, shared_body=None):
     """Trossen ships with the repo; Franka / UR5e appear after scripts/fetch_robots.py."""
     return [pytest.param(n, marks=pytest.mark.skipif(not robot_available(n), reason=f"{n} assets not fetched"))
-            for n, robot in ROBOTS.items() if mode in robot.supported_modes]
+            for n, robot in ROBOTS.items()
+            if mode in robot.supported_modes and (shared_body is None or robot.shared_body == shared_body)]
 
 
 @pytest.fixture(scope="session")

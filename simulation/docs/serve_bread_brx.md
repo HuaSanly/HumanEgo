@@ -1,31 +1,25 @@
 # BRX serve_bread 正向布局与评测
 
-配置：`simulation/configs/serve_bread_brx.yaml`，默认右臂单臂。
+配置 `simulation/configs/serve_bread_brx.yaml` 默认双臂。在 `my_ubuntu` 上
+按 [BRX 导入说明](brx20260825.md) 重新生成包含两条活动手臂的 `brx.xml`。
 
-- 整机底座 `[0, 0, -0.32104]`，保持直立、面向世界 +X，`rpy_deg: [0, 0, 0]`。
-  不转动机器人来适配任务；盘子中心位于机身前方44 cm、左侧7 cm。
-- 头部 `pan_deg: 0`、`tilt_deg: 57`，物理相机为 `right/head_view`。
-  仅在本场景中调整固定头部姿态，原 pick_cube 场景和导入模型保持原值。
-- 桌高1.01 m，桌面世界 z=0.25 m；外置D405高度为世界 z=0.616 m。
-  桌面与策略相机一同升高，保留原任务相机到桌面的标定关系。
-  策略继续使用外置 D405，头部相机用于预览和录像。
-- `perception.hide_robot: true`：估计物体时，分割、深度及 DINO-SAM 输入均隐藏
-  机器人，与已有的去机器人策略 RGB 一致，避免躯干和手臂遮挡面包。
-  仅影响感知渲染，机器人本体、碰撞和预览仍保留。其他场景默认关闭此项。
-- 面包默认 `[0.44, -0.17, 85]`，盘子 `[0.44, 0.07, 0]`，单位为米/度。
-  物体在策略相机中的位置接近原任务的局部范围。
-  物体尺寸、质量、软体参数和摩擦沿用 serve_bread。
-- 场景专用 `rig.initial_joints.right` 保留原Trossen在策略相机中的起始
-  EE旋转（误差小于0.002 rad），起始手位向面包靠近，不再要求起始位置完全一致。
-  起始TCP约为世界 `[0.438, -0.240, 0.390]` m；基座、相机和关节姿态共同
-  调整，使右臂完成搬运时不必转动整机。安全高度仍为桌面下约2.1 cm。
+- 居中底座为 `[0, 0, -0.32104]`，面向世界 +X。头部为 pan 0°、tilt 57°。
+  桌高 1.01 m，桌面世界 z=0.25 m，D405 世界 z=0.616 m。桌面和策略相机同步
+  升高 25 cm。`right/head_view` 用于预览和录像。
+- 双臂布局为盘子 `[0.44, 0, 0]`、右侧可颂 `[0.44, -0.23, 85]`（比例 1.06）、
+  左侧圆面包 `[0.44, 0.23, 95]`，单位为米和度。`--mode single` 使用
+  原单臂布局，面包 `[0.44, -0.17, 85]`、盘子 `[0.44, 0.07, 0]`。
+- 右臂沿用场景专用待机姿态，左臂使用按 URDF 求得的镜像位置。两手 TCP
+  高度均为桌面上约 14 cm。`perception.hide_robot: true` 用于策略感知，
+  两个面包按图像横向分开，盘子共享。左侧图像、关键点和动作使用 HumanEgo
+  的水平镜像，复用官方右手模型。
 
-官方权重、网络、动作解码、`T_align` 和 IK 算法均未修改。沿用 production
-控制参数：抓取阈值 0.70、原有 latch、自动抬升和 idle-done。
-`grasp_assist`、`release_assist`、`withdrawal` 均关闭。
+BRX 使用位置优先 IK。官方权重和 production 控制参数沿用现有设置，
+包括抓取阈值 0.70、latch、自动抬升和 idle-done。
+`grasp_assist`、`release_assist` 和 `withdrawal` 在此任务中关闭。
 权重 SHA-256：`7a90fee7dad1feb2a27c8ee6580f9811f42cdcc3836c77eafee17ab27be01385`。
 
-## 正向布局选择
+## 历史单臂布局选择
 
 在用户要求保持机器人正对桌子后，固定整机yaw=0，比较桌高、基座平移及
 起始关节姿态。六组候选分别测试面包x=0.42/0.44/0.46 m，y=-0.17 m、
@@ -110,7 +104,7 @@ BRX 两组只改变场景初始关节角。因而即使模型和推理代码不�
 
 ```bash
 python simulation/scripts/evaluate.py --config simulation/configs/serve_bread_brx.yaml \
-  --n 50 --scene-seed 7777 --policy-seeds 0 1 2 --workers 1 --out serve_bread_brx_eval_150
+  --mode single --n 50 --scene-seed 7777 --policy-seeds 0 1 2 --workers 1 --out serve_bread_brx_eval_150
 python simulation/scripts/evaluate.py --out serve_bread_brx_eval_150 --resume --workers 1
 ```
 

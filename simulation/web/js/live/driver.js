@@ -61,7 +61,7 @@ class JointInterp {
 export class SimArm {
   constructor(mj, model, data, side, R, T_base_in_world, T_base_in_cam, tcpOffset = 0, toolPitchDeg = 0) {
     Object.assign(this, { mj, model, data, side, R });
-    this.pre = side + '/';
+    this.pre = R.shared_body ? 'right/' : side + '/';
     this.Tbw = T_base_in_world; this.Twb = M.inv4(T_base_in_world); this.Tbc = T_base_in_cam;
     const Rt = R.R_tool_to_ee;   // 3x3 row-major
     const off = M.mul3v(Rt, [0, 0, tcpOffset]);

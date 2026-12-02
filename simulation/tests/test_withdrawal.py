@@ -16,7 +16,32 @@ from humanego_sim.withdrawal import SafeWithdrawal
 def world():
     if not (Path(ASSETS) / ROBOTS["brx20260825"].xml).is_file():
         pytest.skip("BRX assets not imported; run simulation/scripts/import_brx.py")
-    return ServeBreadSim(load_config(str(Path(SIM_ROOT) / "configs/pick_cube_brx.yaml")), render=False)
+    cfg = load_config(str(Path(SIM_ROOT) / "configs/pick_cube_brx.yaml"), {
+        "mode": "single",
+        "rig": {"base_pose": {"right": {"position": [-0.14639, 0.32001, -0.32104]}},
+                "table": {"height": 0.91, "x_min": 0.19},
+                "initial_joints": {"right": [-0.2896, -1.06169, -0.5832, -0.49491, 0.08003, 0.31738, 0.08559]}},
+    })
+    return ServeBreadSim(cfg, render=False)
+
+
+def test_bimanual_withdrawal_includes_the_other_arm_and_tracks_its_own_cube():
+    if not (Path(ASSETS) / ROBOTS["brx20260825"].xml).is_file():
+        pytest.skip("BRX assets not imported; run simulation/scripts/import_brx.py")
+    sim = ServeBreadSim(load_config(str(Path(SIM_ROOT) / "configs/pick_cube_brx.yaml")), render=False)
+    sim.reset(settle=0)
+    for side, other in (("right", "left"), ("left", "right")):
+        guard = SafeWithdrawal(sim, side, {})
+        other_guard = SafeWithdrawal(sim, other, {})
+        bodies = set(sim.m.geom_bodyid[guard.obstacles])
+        assert guard.cube_name == f"cube_{side}"
+        assert sim.obj_bodies[guard.cube_name] == guard.cube_body
+        assert bodies.isdisjoint(guard.moving)
+        assert set(sim.m.geom_bodyid[other_guard.arm_geoms]).issubset(bodies)
+        assert sim.m.body("right/Trunk_Link").id not in bodies
+        assert sim.obj_bodies[f"cube_{other}"] in bodies
+
+
 
 
 @pytest.fixture

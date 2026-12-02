@@ -23,6 +23,15 @@ from humanego_sim.replay import render_episode_video  # noqa: E402
 from humanego_sim.viewer import show_simulation  # noqa: E402
 
 
+def _render_videos(env, log_dir, camera_view, extra_camera_views):
+    print("video:", render_episode_video(env, log_dir, camera=camera_view))
+    for camera in dict.fromkeys(extra_camera_views):
+        if camera != camera_view:
+            safe_name = camera.replace("/", "_").replace("\\", "_")
+            out_path = os.path.join(log_dir, f"episode_{safe_name}.mp4")
+            print("video:", render_episode_video(env, log_dir, out_path=out_path, camera=camera))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=None)
@@ -38,6 +47,9 @@ def main():
     ap.add_argument("--no-intro", action="store_true", help="start from settled objects, matching batch evaluation")
     ap.add_argument("--realtime", action="store_true", help="run policy inference in the background; implies --viewer")
     ap.add_argument("--camera_view", default="front_view")
+    ap.add_argument("--extra_camera_view", action="append", default=[],
+                    help="render an additional MP4 with --video from a camera such as front_view "
+                         "alongside --camera_view (repeatable)")
     ap.add_argument("--duration", type=float, default=5.0, help="physics preview duration (scene-only configs)")
     ap.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     add_profile_arg(ap)
@@ -69,7 +81,7 @@ def main():
             result = record_scene(env, log_dir, scene=scene, duration=args.duration)
         print(json.dumps(dict(result, scene_only=True, log_dir=log_dir), indent=1))
         if args.video:
-            print("video:", render_episode_video(env, log_dir, camera=args.camera_view))
+            _render_videos(env, log_dir, args.camera_view, args.extra_camera_view)
         return
     from humanego_sim.runner import EpisodeRunner
     runner = EpisodeRunner(cfg, device=args.device)
@@ -78,8 +90,7 @@ def main():
     print(json.dumps({"success": res.success, "per_side": res.per_side, "duration": res.duration,
                       "wall": res.wall_time}, indent=1))
     if args.video:
-        p = render_episode_video(runner.env, log_dir, camera=args.camera_view)
-        print("video:", p)
+        _render_videos(runner.env, log_dir, args.camera_view, args.extra_camera_view)
 
 
 if __name__ == "__main__":

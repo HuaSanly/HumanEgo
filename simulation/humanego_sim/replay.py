@@ -16,6 +16,34 @@ def _put(img, text, org, scale=0.55, color=(255, 255, 255), thick=1):
     cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
 
 
+def _draw_policy_overlay(frame, policy_images, t):
+    width = frame.shape[1]
+    tw = width // 3
+    th = int(tw * 3 / 4)
+    y = 8
+    for side, x, label in (
+        ("left", 8, "policy input (left, mirrored)"),
+        ("right", width - tw - 8, "policy input (right)"),
+    ):
+        if side in policy_images:
+            inset = frame[y:y + th, x:x + tw]
+            inset[:] = cv2.resize(policy_images[side], (tw, th))
+            _put(inset, label, (6, 18), 0.45)
+            cv2.rectangle(frame, (x, y), (x + tw, y + th), (255, 255, 255), 1)
+
+    timestamp = f"t = {t:5.1f} s"
+    scale, thickness = 0.7, 2
+    (text_width, _), _ = cv2.getTextSize(timestamp, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
+    # Reserve room for the inset borders and text shadow at smaller output sizes.
+    max_text_width = width - 2 * (tw + 8) - 8
+    if max_text_width <= thickness:
+        return
+    if text_width > max_text_width:
+        scale *= (max_text_width - thickness) / (text_width - thickness)
+        (text_width, _), _ = cv2.getTextSize(timestamp, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
+    _put(frame, timestamp, ((width - text_width) // 2, 28), scale, thick=thickness)
+
+
 def render_episode_video(env, log_dir: str, out_path: str = None, camera: str = "front_view",
                          size=(960, 720), fps: float = 30, show_policy: bool = True):
     """Replay logged physics with the policy input inset visible by default."""
@@ -52,18 +80,7 @@ def render_episode_video(env, log_dir: str, out_path: str = None, camera: str = 
                     p = os.path.join(log_dir, "policy_view", e["image"])
                     if os.path.exists(p):
                         last_imgs[s] = cv2.imread(p)
-        tw = W // 3
-        th = int(tw * 3 / 4)
-        y = 8
-        for s in ("right", "left"):
-            if s in last_imgs:
-                im = cv2.resize(last_imgs[s], (tw, th))
-                x = W - tw - 8
-                main[y:y + th, x:x + tw] = im
-                cv2.rectangle(main, (x, y), (x + tw, y + th), (255, 255, 255), 1)
-                _put(main, f"policy input ({s}{', mirrored' if s == 'left' else ''})", (x + 6, y + 18), 0.45)
-                y += th + 6
-        _put(main, f"t = {fr['t']:5.1f} s", (12, 28), 0.7)
+        _draw_policy_overlay(main, last_imgs, fr["t"])
         caption = (f"HumanEgo {task} scene preview" if ep["meta"].get("scene_only")
                    else f"HumanEgo {task} policy in simulation")
         _put(main, caption, (12, H - 14), 0.5)

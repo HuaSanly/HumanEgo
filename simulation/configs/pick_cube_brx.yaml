@@ -31,9 +31,27 @@ physics:
 control:
   safe_z_min: 0.35104
   bimanual_start_delay: 6.0
+  look_ahead_offset: 12
+  step_stride: 2
+  alpha: 0.5
+  alpha_rot: 0.3
+  duration_smooth_param: 8.0
+  max_pos_step: 0.035
+  max_rot_step: 0.12
+  should_grasp_method: at_idx
   grasp_assist:
-    duration_smooth_param: 3.0
-    close_hold_min: 0.45
+    enabled: true
+    mode: chunk
+    refine: true
+    trigger_distance_m: 0.25
+    position_gain: 1.0
+    max_correction_m: 0.22
+    approach_ramp_steps: 18
+    hold_steps: 10
+    release_ramp_steps: 12
+    close_dist_tol: 0.015
+    close_rot_tol_deg: 12.0
+    orientation_world_rpy_deg: [180, 0, 180]
   release_assist:
     wait_time: 0.4
   withdrawal:

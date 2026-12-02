@@ -29,6 +29,7 @@ import cv2
 import numpy as np
 import torch
 
+from .chunk_grasp_assist import assist_grasp_chunk
 from .controller import SimController
 from .driver import T_to_p
 from .env import REPO_ROOT, ServeBreadSim
@@ -185,8 +186,8 @@ class EpisodeRunner:
         bread centre / long axis / extent from its keypoints, and a place height over the plate."""
         pick_cube = self.task == "pick_cube"
         if pick_cube:
-            assist = self.cc.get("grasp_assist", {})
-            if not (assist.get("enabled") and assist.get("refine", True)):
+            assist = self.cc.get("grasp_assist", {}) or {}
+            if not (assist.get("enabled") and (assist.get("mode") == "chunk" or assist.get("refine", True))):
                 return {}
         env, out = self.env, {}
         Tcw = env.T_cam_in_world
@@ -419,13 +420,13 @@ class EpisodeRunner:
             arm.go_home(duration=3.0)
 
     # ------------------------------------------------------------------
-    def _run_side(self, ctx: SideCtx, clean_bg: np.ndarray, t: float):
+    def _run_side(self, ctx: SideCtx, clean_bg: np.ndarray, t: float, *, policy_entry=None):
         """Synchronous policy path, shared with the async observation/decode stages."""
         request = self._prepare_side(ctx, clean_bg, t)
         started = time.perf_counter()
         result = self.policy.infer(*request["inputs"])
         self._policy_wall += time.perf_counter() - started
-        return self._finish_side(ctx, request, result)
+        return self._finish_side(ctx, request, result, policy_entry=policy_entry)
 
     def _prepare_side(self, ctx: SideCtx, clean_bg: np.ndarray, t: float):
         """Read simulator state on the physics thread and create detached inputs."""
@@ -500,7 +501,7 @@ class EpisodeRunner:
                 "Tv": Tv, "gv": gv, "reference_anchor": reference_anchor,
                 "grasping": st["is_grasping"], "latched": st["latched_obj"]}
 
-    def _finish_side(self, ctx: SideCtx, request: dict, result):
+    def _finish_side(self, ctx: SideCtx, request: dict, result, *, policy_entry=None):
         """Apply a completed prediction on the physics thread only."""
         env, pol, arm = self.env, self.policy, self.env.arms[ctx.side]
         st, hs = ctx.hand, pol.single_hand_side
@@ -529,7 +530,12 @@ class EpisodeRunner:
         # ---- decode (reference frame -> camera frame, absolute) ----
         he = min(int(self.cc.get("exec_horizon", pol.pred_horizon)), pol.pred_horizon)
         pos, o6d, grasp = traj[hs]
-        raw, pT_world = [], []
+        ga = self.cc.get("grasp_assist", {}) or {}
+        chunk_mode = ga.get("enabled") and ga.get("mode") == "chunk"
+        if chunk_mode:
+            grasp = np.asarray(grasp).reshape(-1)
+            he = min(he, len(pos), len(o6d), len(grasp))
+        raw, valid_steps = [], []
         for k in range(he):
             Tv_k = pol.decode_ee_in_cam(pos[k], o6d[k], reference_anchor, self.T_align)
             Treal = mirror_pose(Tv_k) if ctx.is_flip else Tv_k
@@ -539,9 +545,24 @@ class EpisodeRunner:
             pt = self._apply_forced_lift(pt, arm, ctx.forced_lift_counter, ctx.forced_lift_anchor_p_base)
             if not np.any(np.isnan(pt)):
                 raw.append(pt)
-                pT_world.append((env.T_cam_in_world @ np.append(pt[:3], 1.0))[:3])
+                valid_steps.append(k)
         if ctx.forced_lift_counter > 0:
             ctx.forced_lift_counter -= 1
+        if chunk_mode:
+            grasp = grasp[valid_steps]
+            geom = self._geoms.get(ctx.side, {}).get("bread")
+            if geom is not None and not st["is_grasping"] and arm.get_gripper_q() > 0.5:
+                Twc = env.T_world_in_cam
+                target_pos = Twc[:3, :3] @ geom["c"] + Twc[:3, 3]
+                rotation = self._controller.ga_orientation_world.get(ctx.side)
+                target_rot = None if rotation is None else Twc[:3, :3] @ rotation
+                raw, grasp, info = assist_grasp_chunk(
+                    raw, grasp, target_pos, ga, grasp_threshold=self._controller.grasp_threshold,
+                    target_rot_cam=target_rot,
+                )
+                if info is not None and policy_entry is not None:
+                    policy_entry["chunk_grasp_assist"] = info
+        pT_world = [(env.T_cam_in_world @ np.append(pt[:3], 1.0))[:3] for pt in raw]
         return raw, grasp, vis, np.array(pT_world), float(done_prob)
 
     # ------------------------------------------------------------------
@@ -645,7 +666,7 @@ class EpisodeRunner:
         controller = SimController(env.arms, cc)
         release_assists = ({s: ReleaseAssist(env, s, cc.get("release_assist", {}) or {}) for s in sides}
                            if self.task == "pick_cube" else {})
-        geoms = {s: self._perceived_geometry(s, side_objs[s]) for s in sides}
+        self._geoms = geoms = {s: self._perceived_geometry(s, side_objs[s]) for s in sides}
         for s in sides:
             if geoms[s].get("bread"):
                 controller.set_geometry(s, geoms[s]["bread"], env.T_cam_in_world)
@@ -690,7 +711,7 @@ class EpisodeRunner:
                     requests, results, latency_wall = packet
                     step_log = {"t": next(iter(requests.values()))["t"], "applied_t": t,
                                 "latency_wall": latency_wall, "sides": {}}
-                    all_rt, all_g = {}, {}
+                    all_rt, all_g, grasp_windows = {}, {}, {}
                     for s, request in requests.items():
                         ctx = ctxs[s]
                         # A delayed prediction must not undo release/home sequencing.
@@ -707,21 +728,28 @@ class EpisodeRunner:
                                                     "done": float(results[s][1]),
                                                     "grasping": request["grasping"], "latched": request["latched"]}
                             continue
-                        rt, g, vis, pW, dp = self._finish_side(ctx, request, results[s])
+                        entry = {}
+                        rt, g, vis, pW, dp = self._finish_side(ctx, request, results[s], policy_entry=entry)
+                        n_steps = len(rt)
+                        info = entry.get("chunk_grasp_assist")
+                        logged_grasp = g if info is not None else full_grasp
                         rt, g = remaining_plan(rt, g, t - request["t"],
                                                controller.control_freq, controller.step_stride)
                         if rt:
                             all_rt[s], all_g[s] = rt, g
-                        entry = {"traj_world": np.round(pW, 4).tolist(),
-                                 "grasp": np.round(np.asarray(full_grasp).ravel(), 3).tolist(),
-                                 "done": round(dp, 4), "grasping": request["grasping"],
-                                 "latched": request["latched"], "expired": not bool(rt)}
+                            if info is not None:
+                                skipped = n_steps - len(rt)
+                                grasp_windows[s] = (info["close_idx"] - skipped, info["release_end"] - skipped)
+                        entry.update(traj_world=np.round(pW, 4).tolist(),
+                                     grasp=np.round(np.asarray(logged_grasp).ravel(), 3).tolist(),
+                                     done=round(dp, 4), grasping=request["grasping"],
+                                     latched=request["latched"], expired=not bool(rt))
                         if img_dir is not None:
                             fn = f"{n_pol:04d}_{s}.jpg"
                             cv2.imwrite(os.path.join(img_dir, fn), vis, [cv2.IMWRITE_JPEG_QUALITY, 88])
                             entry["image"] = fn
                         step_log["sides"][s] = entry
-                    controller.update_target(all_rt, all_g)
+                    controller.update_target(all_rt, all_g, grasp_windows=grasp_windows)
                     policy_log.append(step_log)
                     n_pol += 1
                 if t >= next_pol - 1e-9 and not inference.busy and t < T_max:
@@ -736,16 +764,16 @@ class EpisodeRunner:
             # ---- synchronous evaluation keeps its original one-period delivery ----
             if inference is None and t >= next_pol - 1e-9:
                 if pending is not None:
-                    rt, grasp = pending
+                    rt, grasp, grasp_windows = pending
                     active = {s: chunk for s, chunk in rt.items() if not controller.muted[s]}
-                    controller.update_target(active, {s: grasp[s] for s in active})
+                    controller.update_target(active, {s: grasp[s] for s in active}, grasp_windows=grasp_windows)
                     pending = None
                 if not ctxs["right"].is_active:
                     ctxs["right"].is_active = True
                 if len(sides) > 1 and not ctxs["left"].is_active and t >= start_delay:
                     ctxs["left"].is_active = True
                 clean = self.perception.clean_background()
-                all_rt, all_g = {}, {}
+                all_rt, all_g, grasp_windows = {}, {}, {}
                 step_log = {"t": t, "sides": {}}
                 for s in ("right", "left"):
                     if s not in ctxs:
@@ -753,17 +781,21 @@ class EpisodeRunner:
                     ctx = ctxs[s]
                     if not ctx.is_active or ctx.wrap_phase is not None:
                         continue
-                    rt, g, vis, pW, dp = self._run_side(ctx, clean, t)
+                    entry = {}
+                    rt, g, vis, pW, dp = self._run_side(ctx, clean, t, policy_entry=entry)
                     all_rt[s], all_g[s] = rt, g
-                    entry = {"traj_world": np.round(pW, 4).tolist(), "grasp": np.round(np.asarray(g).ravel(), 3).tolist(),
-                             "done": round(dp, 4), "grasping": ctx.hand["is_grasping"],
-                             "latched": ctx.hand["latched_obj"]}
+                    info = entry.get("chunk_grasp_assist")
+                    if info is not None:
+                        grasp_windows[s] = (info["close_idx"], info["release_end"])
+                    entry.update(traj_world=np.round(pW, 4).tolist(), grasp=np.round(np.asarray(g).ravel(), 3).tolist(),
+                                 done=round(dp, 4), grasping=ctx.hand["is_grasping"],
+                                 latched=ctx.hand["latched_obj"])
                     if img_dir is not None:
                         fn = f"{n_pol:04d}_{s}.jpg"
                         cv2.imwrite(os.path.join(img_dir, fn), vis, [cv2.IMWRITE_JPEG_QUALITY, 88])
                         entry["image"] = fn
                     step_log["sides"][s] = entry
-                pending = (all_rt, all_g)
+                pending = (all_rt, all_g, grasp_windows)
                 policy_log.append(step_log)
                 n_pol += 1
                 next_pol += P

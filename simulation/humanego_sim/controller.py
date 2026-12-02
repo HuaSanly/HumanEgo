@@ -37,6 +37,7 @@ class SimController:
         self.duration_smooth_param = float(c.get("duration_smooth_param", 1.0))
         self.grasp_threshold = float(c.get("grasp_threshold", 0.5))
         self.should_grasp_method = c.get("should_grasp_method", "first")
+        self.indexed_grasp = self.should_grasp_method in ("at_idx", "window_at_idx")
         self.grasp_k = {"first_k": int(c.get("grasp_k_first", 1)), "last_k": int(c.get("grasp_k_last", 1)),
                         "sum_k": int(c.get("grasp_k_sum", 3)), "any_k": int(c.get("grasp_k_any", 50))}
         self.use_safety_cage = bool(c.get("use_safety_cage", True))
@@ -56,6 +57,9 @@ class SimController:
         # reading and re-grasp if it closed on air or the bread slipped out.
         ga = c.get("grasp_assist", {}) or {}
         self.ga_on = bool(ga.get("enabled", False))
+        self.ga_mode = str(ga.get("mode", "skill"))
+        self.ga_close_dist = float(ga.get("close_dist_tol", np.inf))
+        self.ga_close_rot = np.deg2rad(float(ga.get("close_rot_tol_deg", np.inf)))
         self.ga_refine = bool(ga.get("refine", True))
         self.ga_lat_gain = float(ga.get("lateral_gain", 0.7))      # pull towards the bread's long axis
         self.ga_along_max = float(ga.get("along_max", 0.045))      # m from the bread centre along its axis
@@ -139,6 +143,8 @@ class SimController:
         self.n_ik_fail = {s: 0 for s in sides}
         self.shared_gprob = {s: None for s in sides}
         self.active_gprob = {s: None for s in sides}
+        self.shared_grasp_window = {s: None for s in sides}
+        self.active_grasp_window = {s: None for s in sides}
         self.gs = {s: {"state": "free", "target": None, "t0": 0.0, "tries": 0, "empty_t": None, "cool_until": 0.0}
                    for s in sides}
         self.events = {s: [] for s in sides}
@@ -175,11 +181,14 @@ class SimController:
             return bool(np.sum(g > th) >= self.grasp_k["sum_k"])
         return bool(g[0] > th)
 
-    def update_target(self, traj_dict: Dict[str, List[np.ndarray]], grasp_dict: Dict[str, np.ndarray]):
+    def update_target(self, traj_dict: Dict[str, List[np.ndarray]], grasp_dict: Dict[str, np.ndarray],
+                      *, grasp_windows=None):
+        """Queue plans with optional (close index, exclusive release end) pairs."""
+        grasp_windows = grasp_windows or {}
         for side, chunk in traj_dict.items():
             if side not in self.arms or len(chunk) == 0:
                 continue
-            should_grasp = self._should_grasp(grasp_dict.get(side, np.zeros(len(chunk))))
+            grasp = np.asarray(grasp_dict.get(side, np.zeros(len(chunk)))).ravel()
             hb = self.history[side]
             hb.append(chunk)
             if len(hb) > self.max_history_len:
@@ -200,17 +209,51 @@ class SimController:
                     break
                 q = self._avg_quat(quats, ws)
                 ens.append(np.concatenate([sp / np.sum(ws), R.from_quat(q).as_rotvec()]))
-            if self.grasp_latch:
-                if not should_grasp:
-                    self._latch_ever_open[side] = True
-                elif self._latch_ever_open[side]:
-                    self._latch_locked[side] = True
-                if self._latch_locked[side]:
-                    should_grasp = True
             if not self.muted[side]:
                 self.shared_traj[side] = ens
-                self.shared_grip[side] = 1.0 if should_grasp else 0.0
-                self.shared_gprob[side] = np.asarray(grasp_dict.get(side, np.zeros(len(chunk)))).ravel()[:len(ens)]
+                self.shared_gprob[side] = grasp[:len(ens)]
+                self.shared_grasp_window[side] = grasp_windows.get(side)
+            if not self.indexed_grasp:
+                should_grasp = self._latch_grasp(side, self._should_grasp(grasp))
+                if not self.muted[side]:
+                    self.shared_grip[side] = float(should_grasp)
+
+    def _latch_grasp(self, side, want_close):
+        if self.grasp_latch:
+            if not want_close:
+                self._latch_ever_open[side] = True
+            elif self._latch_ever_open[side]:
+                self._latch_locked[side] = True
+            return want_close or self._latch_locked[side]
+        return want_close
+
+    def _keep_assisted_chunk(self, side, start_idx):
+        """Keep advancing if a fresh assisted plan would postpone this grasp."""
+        current = self.active_grasp_window[side]
+        pending = self.shared_grasp_window[side]
+        if not (self.ga_on and self.ga_mode == "chunk" and self.indexed_grasp and current and pending):
+            return False
+        idx = self.traj_idx[side]
+        close, window_end = current
+        next_close, next_window_end = pending
+        return idx < min(window_end, len(self.active_traj[side])) and (
+            start_idx >= next_window_end or next_close - start_idx > max(0, close - idx)
+        )
+
+    def _indexed_want_close(self, side, arm, idx, actual):
+        gp = self.active_gprob[side]
+        count = max(1, self.grasp_k["first_k"]) if self.should_grasp_method == "window_at_idx" else 1
+        want_close = bool(gp is not None and np.any(gp[idx:idx + count] > self.grasp_threshold))
+        if (want_close and self.ga_on and self.ga_mode == "chunk" and not arm.gripper_cmd_closed()
+                and side in self.geom):
+            Tcw = self.T_cam_in_world
+            pos_world = Tcw[:3, :3] @ actual[:3] + Tcw[:3, 3]
+            want_close = np.linalg.norm(pos_world - self.geom[side]["c"]) <= self.ga_close_dist
+            rotation = self.ga_orientation_world.get(side)
+            if want_close and rotation is not None and np.isfinite(self.ga_close_rot):
+                rot_world = Tcw[:3, :3] @ R.from_rotvec(actual[3:]).as_matrix()
+                want_close = R.from_matrix(rotation.T @ rot_world).magnitude() <= self.ga_close_rot
+        return self._latch_grasp(side, want_close)
 
     # ------------------------------------------------------------------ grasp skill
     def set_geometry(self, side: str, geom: dict, T_cam_in_world: np.ndarray):
@@ -391,8 +434,10 @@ class SimController:
 
     def clear(self, side: str):
         self.shared_traj[side] = []
+        self.shared_grasp_window[side] = None
         self.history[side] = []
         self.active_traj[side] = []
+        self.active_grasp_window[side] = None
         self.last_cmd[side] = None
 
     # ------------------------------------------------------------------
@@ -402,10 +447,14 @@ class SimController:
         self.t += dt
         for side, arm in self.arms.items():
             if len(self.shared_traj[side]) > 0:
-                self.active_traj[side] = self.shared_traj[side]
-                self.active_gprob[side] = self.shared_gprob[side]
-                self.traj_idx[side] = min(self.look_ahead_offset, len(self.active_traj[side]) - 1)
-                self.shared_traj[side] = []
+                start_idx = min(self.look_ahead_offset, len(self.shared_traj[side]) - 1)
+                if not self._keep_assisted_chunk(side, start_idx):
+                    self.active_traj[side] = self.shared_traj[side]
+                    self.active_gprob[side] = self.shared_gprob[side]
+                    self.active_grasp_window[side] = self.shared_grasp_window[side]
+                    self.traj_idx[side] = start_idx
+                    self.shared_traj[side] = []
+                    self.shared_grasp_window[side] = None
             if self.muted[side]:
                 self.active_traj[side] = []
                 self.last_cmd[side] = None
@@ -418,7 +467,10 @@ class SimController:
             actual = arm.get_p_in_cam()
             want_close = self.shared_grip[side] > self.grasp_threshold
             override = None
-            if self.ga_on:
+            if self.indexed_grasp:
+                want_close = self._indexed_want_close(side, arm, idx, actual)
+                self.shared_grip[side] = float(want_close)
+            if self.ga_on and self.ga_mode == "skill":
                 override, want_close = self._skill(side, arm, want_close, traj, idx, actual)
                 if override is not None:
                     target = override.copy()

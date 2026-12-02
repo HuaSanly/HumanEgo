@@ -46,7 +46,7 @@ single_hand: True
 single_hand_side: "right"
 hand_tracking_method: "hamer"
 data_sources:
-  spatial: 72
+  spatial: 1000  # Include all Spatial sessions (numbered 000–999).
 eval_source: "spatial"
 num_workers: 8
 

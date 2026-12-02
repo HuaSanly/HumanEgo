@@ -420,13 +420,40 @@ def test_grasp_assist_skips_unusable_geometry(grasp_assist_settings, invalid):
     assert meta is None
 
 
-def test_adapter_traces_grasp_assist_before_smoothing(grasp_assist_settings, monkeypatch):
+def test_grasp_assist_truncated_approach_ramp_progresses_before_close(
+    grasp_assist_settings,
+):
+    _, prepared, _ = adapter_input()
+    prepared.scene.objects["bread"].T_in_cam[:3, 3] = [0.06, 0.0, 0.0]
+    settings = grasp_assist_settings | {
+        "target_object_key": "bread",
+        "position_gain": 1.0,
+        "approach_ramp_steps": 12,
+        "hold_steps": 0,
+        "release_ramp_steps": 0,
+    }
+    poses = np.tile(np.eye(4), (4, 1, 1))
+    grasp = np.array([0.0, 0.9, 0.9, 0.9])
+
+    assisted, meta = _assist_grasp_poses(
+        poses, grasp, prepared.scene, np.eye(4), settings
+    )
+
+    assert meta["close_idx"] == 1
+    np.testing.assert_allclose(assisted[:, 0, 3], [0.03, 0.06, 0.0, 0.0], atol=1e-12)
+
+
+def test_adapter_traces_grasp_assist_after_smoothing(grasp_assist_settings, monkeypatch):
     adapter, prepared, grasp = adapter_input()
+    target = np.eye(4, dtype=np.float32)
+    target[0, 3] = 0.04
+    adapter.policy.decode_ee_in_cam.return_value = target
     grasp[1] = 0.9
     prepared.scene.objects["bread"].T_in_cam[0, 3] = 0.10
     adapter.grasp_assist = grasp_assist_settings | {
         "target_object_key": "bread",
-        "approach_ramp_steps": 0,
+        "position_gain": 1.0,
+        "approach_ramp_steps": 12,
         "hold_steps": 0,
         "release_ramp_steps": 0,
     }
@@ -447,13 +474,16 @@ def test_adapter_traces_grasp_assist_before_smoothing(grasp_assist_settings, mon
     actions = adapter.predict_action_chunk(prepared).numpy()[0]
 
     raw = trace_arrays["output/predicted_ee_actions.npy"]
+    smoothed = trace_arrays["output/smoothed_ee_actions.npy"]
     assisted = trace_arrays["output/assisted_ee_actions.npy"]
-    np.testing.assert_array_equal(raw[:, 0], np.zeros(50))
-    np.testing.assert_allclose(assisted[:3, 0], [0, 0.08, 0])
-    np.testing.assert_allclose(actions[:3, 0], [0, 0.04, 0.02])
+    np.testing.assert_allclose(raw[:3, 0], [0.04, 0.04, 0.04], atol=1e-6)
+    np.testing.assert_allclose(smoothed[:3, 0], [0.02, 0.03, 0.035], atol=1e-6)
+    np.testing.assert_allclose(assisted[:3, 0], [0.055, 0.10, 0.035], atol=1e-6)
+    np.testing.assert_allclose(actions[:3, 0], [0.055, 0.10, 0.035], atol=1e-6)
     np.testing.assert_array_equal(actions[:, -1], grasp[:, 0])
     (name, meta), _ = trace.json.call_args
     assert name == "output/grasp_assist.json"
     assert meta["target_object_key"] == "bread"
     assert meta["close_idx"] == 1
+    assert meta["dist_m"] == pytest.approx(0.07, abs=1e-6)
     record_done.assert_called_once_with(0.2)

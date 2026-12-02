@@ -83,7 +83,11 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
     ramp_start = max(0, close_idx - settings["approach_ramp_steps"])
     if ramp_start < close_idx:
         span = close_idx - ramp_start
-        weights = _smoothstep(np.arange(span) / span)
+        if close_idx < settings["approach_ramp_steps"]:
+            progress = np.arange(1, span + 1) / (span + 1)
+        else:
+            progress = np.arange(span) / span
+        weights = _smoothstep(progress)
         assisted[ramp_start:close_idx, :3, 3] += weights[:, None] * correction
 
     hold_steps = settings["hold_steps"]
@@ -304,6 +308,21 @@ class HumanEgoPolicy(PreTrainedPolicy):
             raise ValueError(
                 "ICTPolicy produced a non-finite or malformed action chunk"
             )
+        smoothing = self.trajectory_smoothing
+        if smoothing.get("enabled", False):
+            # Smooth decoded predictions before grasp assist so EMA lag does not
+            # pull the assisted close pose away from the target object.
+            measured_ee = scene.hand_in_cam @ np.linalg.inv(self.T_align)
+            poses = _smooth_ee_poses(
+                poses,
+                measured_ee,
+                alpha_pos=smoothing["alpha_pos"],
+                alpha_rot=smoothing["alpha_rot"],
+            )
+            actions[:, :3] = poses[:, :3, 3]
+            actions[:, 3:9] = poses[:, :3, :2].reshape(50, 6)
+            if trace:
+                trace.array("output/smoothed_ee_actions.npy", actions)
         poses, assist = _assist_grasp_poses(
             poses, grasp, scene, self.T_align, self.grasp_assist
         )
@@ -321,18 +340,6 @@ class HumanEgoPolicy(PreTrainedPolicy):
             if trace:
                 trace.json("output/grasp_assist.json", assist)
                 trace.array("output/assisted_ee_actions.npy", actions)
-        smoothing = self.trajectory_smoothing
-        if smoothing.get("enabled", False):
-            # The scene stores the measured EE pose in the model hand convention.
-            measured_ee = scene.hand_in_cam @ np.linalg.inv(self.T_align)
-            smoothed = _smooth_ee_poses(
-                poses,
-                measured_ee,
-                alpha_pos=smoothing["alpha_pos"],
-                alpha_rot=smoothing["alpha_rot"],
-            )
-            actions[:, :3] = smoothed[:, :3, 3]
-            actions[:, 3:9] = smoothed[:, :3, :2].reshape(50, 6)
         record_done_probability(float(done))
         logger.info(
             "policy_completed %s done=%s inference_s=%.4f grasp_range=[%.5f,%.5f] first_action=%s last_action=%s",

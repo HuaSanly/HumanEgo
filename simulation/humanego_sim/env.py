@@ -130,7 +130,8 @@ class ServeBreadSim:
                                   tool_pitch_deg=float(control.get("tool_pitch_deg", 0.0)),
                                   home_joints=self.home_joints(s),
                                   initial_joints=self.initial_joints(s),
-                                  ik_mode=control.get("ik_mode"))
+                                  ik_mode=control.get("ik_mode"),
+                                  ik_max_joint_vel=control.get("ik_max_joint_vel"))
 
     # ----------------------------------------------------------------- reset
     def reset(self, scene: Optional[dict] = None, settle: float = 0.4, arm_q: Optional[dict] = None):

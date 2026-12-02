@@ -109,7 +109,7 @@ def test_real_clearance_opening_and_return_leave_the_container_untouched(held):
     assert guard.outcome == "finished", guard.report()
     assert maximum_force < 0.05
     assert maximum_shift < 0.003
-    np.testing.assert_allclose(arm.get_j(), arm.robot.home_joints, atol=0.012)
+    np.testing.assert_allclose(arm.get_j(), arm.home_joints, atol=0.012)
     from humanego_sim.container import contains_points
     half = np.asarray(held.cfg["scene"]["objects"]["cube"]["size"]) / 2
     corners = np.array([[x, y, z] for x in (-half[0], half[0])

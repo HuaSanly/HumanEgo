@@ -158,7 +158,7 @@ class SimArm:
                  T_base_in_world: np.ndarray, T_base_in_cam: np.ndarray,
                  ik_damping: float = 0.02, ik_iters: Optional[int] = None, tcp_offset: float = 0.0,
                  tool_pitch_deg: float = 0.0, *, home_joints=None, initial_joints=None,
-                 ik_mode: Optional[str] = None):
+                 ik_mode: Optional[str] = None, ik_max_joint_vel: Optional[float] = None):
         self.m, self.d = model, data
         self.side = side
         robot = robot.for_side(side)
@@ -189,6 +189,9 @@ class SimArm:
         self.ik_mode = robot.ik_mode if ik_mode is None else ik_mode
         if self.ik_mode not in ("legacy", "position_priority"):
             raise ValueError(f"unknown control.ik_mode: {self.ik_mode!r}")
+        self.ik_max_joint_vel = 1.8 if ik_max_joint_vel is None else float(ik_max_joint_vel)
+        if not np.isfinite(self.ik_max_joint_vel) or self.ik_max_joint_vel <= 0:
+            raise ValueError("control.ik_max_joint_vel must be finite and positive")
         self.ik_iters = ik_iters if ik_iters is not None else (6 if self.ik_mode == "position_priority" else 3)
 
         self.jids = [model.joint(self.prefix + j).id for j in robot.arm_joints]
@@ -500,14 +503,15 @@ class SimArm:
         size = np.linalg.norm(dq)
         return dq * (0.3 / size) if size > 0.3 else dq
 
-    def _ik_position_priority(self, target, seed, iters, tol):
+    def _ik_position_priority(self, target, seed, iters, tol, *, position_only=False):
         dk = self._dk
         dk.qpos[:] = self.d.qpos
         q0 = np.clip(seed, self.qlo, self.qhi)
         p_t, R_t = target[:3, 3], target[:3, :3]
-        pos_scale, rot_scale, rot_weight = 0.005, 0.20, 0.25
+        pos_scale, rot_scale = 0.005, 0.20
+        rot_weight = 0.0 if position_only else 0.25
         weights = np.repeat([1 / pos_scale, rot_weight / rot_scale], 3)
-        seed_weight2 = 0.025 ** 2
+        seed_weight2 = 0.20 ** 2
         damping2 = max(self.ik_damping, 1e-6) ** 2
 
         def error(q):
@@ -521,43 +525,45 @@ class SimArm:
             mujoco.mj_jacSite(self.m, dk, self._jacp, self._jacr, self.sid)
             return np.vstack((self._jacp[:, self.dadr], self._jacr[:, self.dadr]))
 
-        def weighted_cost(q, e):
+        def weighted_cost(e):
             weighted = weights * e
-            delta = q - q0
-            return weighted @ weighted + seed_weight2 * (delta @ delta)
+            return weighted @ weighted
 
-        def position_cost(q, e):
+        def position_cost(e):
             return e[:3] @ e[:3]
 
-        def advance(q, dq, e, cost):
-            current = cost(q, e)
+        def advance(q, dq, e, cost, step_weight2=0.0):
+            current = cost(e)
             if np.linalg.norm(dq) < 1e-9:
                 return q, e
             for fraction in (1.0, 0.5, 0.25, 0.125):
                 trial = np.clip(q + fraction * dq, self.qlo, self.qhi)
                 trial_error = error(trial)
-                if cost(trial, trial_error) < current:
+                step = trial - q
+                if cost(trial_error) + step_weight2 * (step @ step) < current:
                     return trial, trial_error
             return q, e
 
         q = q0
         e0 = e = error(q)
         for _ in range(iters):
-            if np.linalg.norm(e[:3]) < tol and np.linalg.norm(e[3:]) < 2e-3:
+            if np.linalg.norm(e[:3]) < tol and (position_only or np.linalg.norm(e[3:]) < 2e-3):
                 return q, float(np.linalg.norm(e[:3]))
             J = weights[:, None] * jacobian()
             residual = weights * e
 
             def weighted_step(free):
                 Jf = J[:, free]
-                rhs = Jf.T @ residual + seed_weight2 * (q0 - q)[free]
+                rhs = Jf.T @ residual
+                # Regularize each step about the current iterate so a distant
+                # reachable pose can converge without bias from the initial seed.
                 # Increase damping toward nearby limits so other joints can
                 # take over before the wrist saturates.
                 clearance = np.where(rhs >= 0, (self.qhi - q)[free], (q - self.qlo)[free])
                 damping = damping2 + seed_weight2 + 0.001 / np.maximum(clearance, 1e-5)
                 return np.linalg.solve(Jf.T @ Jf + np.diag(damping), rhs)
 
-            trial, e = advance(q, self._bounded_ik_step(q, weighted_step), e, weighted_cost)
+            trial, e = advance(q, self._bounded_ik_step(q, weighted_step), e, weighted_cost, seed_weight2)
             if trial is q:
                 break
             q = trial
@@ -571,7 +577,7 @@ class SimArm:
         # Fall back from the closer position. An orientation step must improve
         # the actual TCP position even when clipping or nonlinear FK breaks the
         # first-order position nullspace.
-        if position_cost(q0, e0) < position_cost(q, e):
+        if position_cost(e0) < position_cost(e):
             q, e = q0, e0
         for _ in range(iters):
             if np.linalg.norm(e[:3]) < tol:
@@ -586,14 +592,16 @@ class SimArm:
                 coefficients = (u[:, :len(s)].T @ (e[:3] / pos_scale)) * s / (s**2 + damping2)
                 primary = vh[:len(s)].T @ coefficients
                 null = vh[rank:].T
-                if not orient or not null.size:
+                if position_only or not orient or not null.size:
                     return primary
                 Jn = Jr[:, free] @ null
                 residual = e[3:] * (rot_weight / rot_scale) - Jr[:, free] @ primary
-                secondary = null @ (Jn.T @ np.linalg.solve(Jn @ Jn.T + damping2 * np.eye(3), residual))
-                # Limit large nullspace moves so they leave room for the
-                # primary step within the joint-step budget.
-                secondary_limit = max(np.linalg.norm(primary), 0.3)
+                seed_delta = null.T @ ((q0 - q)[free] - primary)
+                rhs = Jn.T @ residual + seed_weight2 * seed_delta
+                secondary = null @ np.linalg.solve(
+                    Jn.T @ Jn + (damping2 + seed_weight2) * np.eye(null.shape[1]), rhs)
+                # As position converges, allow proportionally less travel for orientation.
+                secondary_limit = min(np.linalg.norm(primary), 0.05)
                 secondary_size = np.linalg.norm(secondary)
                 if secondary_size > secondary_limit:
                     secondary *= secondary_limit / secondary_size
@@ -616,7 +624,25 @@ class SimArm:
             self.q_cmd = self.jinterp.update(t)
         elif self.mode == "cartesian":
             T_raw = self.cinterp.update(t)
-            self.q_cmd, _ = self.ik(T_raw, self.q_cmd)
+            q_next, _ = self.ik(T_raw, self.q_cmd)
+            if self.ik_mode == "position_priority":
+                dq = q_next - self.q_cmd
+                max_step = self.ik_max_joint_vel * self.m.opt.timestep
+                largest_step = np.linalg.norm(dq, ord=np.inf)
+                if largest_step > max_step:
+                    q_next = self.q_cmd + dq * (max_step / largest_step)
+                    target_p = T_raw[:3, 3]
+                    lag = np.linalg.norm(target_p - self.fk_raw(q_next)[:3, 3])
+                    # Give translation the joint-rate budget when wrist tracking delays the TCP.
+                    if lag > 5e-4:
+                        q_pos, _ = self._ik_position_priority(
+                            self.T_base_in_world @ T_raw, self.q_cmd, self.ik_iters, 2e-4, position_only=True)
+                        dq_pos = q_pos - self.q_cmd
+                        size = max(max_step, np.linalg.norm(dq_pos, ord=np.inf))
+                        q_pos = self.q_cmd + dq_pos * (max_step / size)
+                        if np.linalg.norm(target_p - self.fk_raw(q_pos)[:3, 3]) < lag:
+                            q_next = q_pos
+            self.q_cmd = q_next
         if self.mode != "idle":
             self.d.ctrl[self.aids] = self.q_cmd
         # gripper (linear position profile, like set_gripper_position(goal_time))

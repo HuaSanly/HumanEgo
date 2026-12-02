@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation as R
 
-from conftest import robots_with_assets
+from conftest import robot_available, robots_with_assets
 from humanego_sim.driver import T_to_p, p_to_T
 from humanego_sim.env import SIM_ROOT, ServeBreadSim, load_config
 
@@ -67,6 +67,37 @@ def test_ik_round_trip(robot):
             assert np.all(q >= arm.qlo - 1e-9) and np.all(q <= arm.qhi + 1e-9)
             n_ok += err < 1e-3 and rot_err < 1e-2
         assert n_ok >= 7, f"{robot}/{side}: IK converged on {n_ok}/8 reachable targets"
+
+
+@pytest.mark.skipif(not robot_available("brx20260825"), reason="BRX assets not fetched")
+def test_cartesian_update_limits_joint_velocity_and_reaches_target():
+    cfg = config_for("brx20260825")
+    cfg["control"]["ik_max_joint_vel"] = 1.2
+    env = ServeBreadSim(cfg, render=False)
+    env.reset(settle=0.0)
+    arm = env.arms["right"]
+    q0 = arm.q_cmd.copy()
+    q_goal = q0.copy()
+    q_goal[0] += 0.06
+    target = arm.fk_raw(q_goal)
+    max_step = cfg["control"]["ik_max_joint_vel"] * env.dt
+
+    q_ik, _ = arm.ik(target, q0, iters=60)
+    assert np.max(np.abs(q_ik - q0)) > max_step
+    assert arm.move_p(T_to_p(target @ arm.C), duration=env.dt)
+
+    for step in range(1, 101):
+        previous = arm.q_cmd.copy()
+        arm.update(step * env.dt)
+        delta = np.max(np.abs(arm.q_cmd - previous))
+        assert delta <= max_step + 1e-12
+        if step == 1:
+            assert delta == pytest.approx(max_step)
+        np.testing.assert_array_equal(env.d.ctrl[arm.aids], arm.q_cmd)
+
+    actual = arm.fk_raw(arm.q_cmd)
+    assert np.linalg.norm(actual[:3, 3] - target[:3, 3]) < 0.0005
+    assert R.from_matrix(actual[:3, :3] @ target[:3, :3].T).magnitude() < 0.005
 
 
 @pytest.mark.parametrize("robot", robots_with_assets())

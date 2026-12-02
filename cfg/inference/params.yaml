@@ -1,8 +1,14 @@
+task: pick_cube
+tasks_dir: tasks
+
 # Paths are relative to this file; BRX calibration remains explicitly unmeasured.
 policy:
-  ckpt: ../../runs/pick_cube/HumanEgo_anchor/latest.pt
   num_inference_steps: 20
+  ode_cache: true
+  cuda_graph: true
   device: cuda
+  noise_seed: 0
+  noise_path: null
 camera:
   image_size_hw:
   - 480
@@ -18,10 +24,9 @@ perception:
     - 0.15
     - 2.5
     lr_threshold_px: 1.0
-  anchor_key: obj1
-  object_prompts:
-    obj1: a blue plastic container .
-    obj2: a red block .
+  # false skips arm DINO/SAM2/LaMa and startup LaMa loading.
+  # Object localization and 2D gripper/object rendering remain available.
+  erase_arms: true
   erase_prompt: a robot arm . a robot gripper .
   segmentation:
     dino_model_id: IDEA-Research/grounding-dino-tiny
@@ -92,9 +97,29 @@ perception:
       - 255
       - 0
 deployment:
+  log_dir: ../../runs/inference
+  log_level: INFO
+  action_deadline_s: 30.0
+  idle_timeout_s: 60.0
+  warmup_calls: 2
   diagnostic_dir: null
   diagnostic_mode: canvas  # full saves per-request process data when diagnostic_dir is set
   name: humanego-pick-cube-anchor
   mode: chunk
   action_fps: 30.0
   listen_endpoint: tcp/0.0.0.0:7447
+  trajectory_smoothing:
+    enabled: false
+    alpha_pos: 0.5
+    alpha_rot: 0.5
+  grasp_assist:
+    enabled: false
+    target_object_key: null  # null selects the object nearest the predicted closing EE
+    grasp_threshold: 0.65
+    trigger_distance_m: 0.15
+    position_gain: 0.8
+    max_correction_m: 0.08
+    target_offset_cam_m: [0.0, 0.0, 0.0]  # metres in the left rectified optical frame
+    approach_ramp_steps: 12
+    hold_steps: 6
+    release_ramp_steps: 12

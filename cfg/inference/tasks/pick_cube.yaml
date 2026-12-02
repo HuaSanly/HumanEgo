@@ -1,0 +1,5 @@
+ckpt: ../../../runs/pick_cube/HumanEgo_anchor/latest.pt
+anchor_key: obj1
+object_prompts:
+  obj1: a blue plastic container .
+  obj2: a red block .

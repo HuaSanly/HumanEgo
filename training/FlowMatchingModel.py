@@ -19,6 +19,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from typing import Dict, Tuple, Optional
 
 # ------------------------------------------------------------
@@ -142,6 +143,41 @@ class TransformerDecoderBlock(nn.Module):
             q = self.norm3(q + q2)
 
         return q
+
+    def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
+        batch, length, dim = x.shape
+        return x.reshape(batch, length, self.num_heads, dim // self.num_heads).transpose(1, 2)
+
+    def project_cross_kv(self, ctx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        attn = self.cross_attn
+        dim = attn.embed_dim
+        k, v = F.linear(ctx, attn.in_proj_weight[dim:], attn.in_proj_bias[dim:]).chunk(2, dim=-1)
+        return self._split_heads(k), self._split_heads(v)
+
+    def _attend(self, attn, q, k, v, bias=None):
+        q = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0)
+        return attn.out_proj(q.transpose(1, 2).reshape(q.size(0), q.size(2), attn.embed_dim))
+
+    def _self_attend(self, q: torch.Tensor) -> torch.Tensor:
+        attn = self.self_attn
+        projected = F.linear(q, attn.in_proj_weight, attn.in_proj_bias).chunk(3, dim=-1)
+        return self._attend(attn, *(self._split_heads(x) for x in projected))
+
+    def _cross_attend(self, q, cross_k, cross_v, cross_attn_bias):
+        attn = self.cross_attn
+        dim = attn.embed_dim
+        q = F.linear(q, attn.in_proj_weight[:dim], attn.in_proj_bias[:dim])
+        return self._attend(attn, self._split_heads(q), cross_k, cross_v, cross_attn_bias)
+
+    def forward_cached(self, q, cross_k, cross_v, cross_attn_bias=None):
+        if self.use_pre_norm:
+            q = q + self._self_attend(self.norm1(q))
+            q = q + self._cross_attend(self.norm2(q), cross_k, cross_v, cross_attn_bias)
+            return q + self.mlp(self.norm3(q))
+
+        q = self.norm1(q + self._self_attend(q))
+        q = self.norm2(q + self._cross_attend(q, cross_k, cross_v, cross_attn_bias))
+        return self.norm3(q + self.mlp(q))
 
 
 # ------------------------------------------------------------
@@ -278,6 +314,9 @@ class FlowMatchingModel(nn.Module):
         # Learnable Gaussian Spotlight for Region Attention
         if self.use_region_attn:
             self.spatial_sigma = nn.Parameter(torch.tensor(0.15))
+            grid_h, grid_w = img_size[0] // patch_size, img_size[1] // patch_size
+            self.register_buffer("grid_x", torch.arange(grid_w).view(1, 1, grid_w), persistent=False)
+            self.register_buffer("grid_y", torch.arange(grid_h).view(1, grid_h, 1), persistent=False)
 
         w = self._build_horizon_weights(pred_horizon, horizon_weighting, horizon_beta)
         self.register_buffer("horizon_weights", w, persistent=False)
@@ -292,18 +331,13 @@ class FlowMatchingModel(nn.Module):
             w = torch.ones(K)
         return w / w.sum()
 
-    def _generate_spatial_bias(self, anchor_uv: torch.Tensor, T_ict: int, N_vis: int) -> torch.Tensor:
-        """ Generates a dynamic Gaussian bias mask centered at the Anchor Object. """
+    def _spatial_bias(self, anchor_uv: torch.Tensor, T_ict: int, N_vis: int) -> torch.Tensor:
+        """Gaussian bias centered at the anchor, shared by all heads and queries."""
         B = anchor_uv.size(0)
-        grid_h, grid_w = self.img_size[0] // self.patch_size, self.img_size[1] // self.patch_size
-        
+        grid_h, grid_w = self.grid_y.size(1), self.grid_x.size(2)
         center_x = anchor_uv[:, 0] * grid_w
         center_y = anchor_uv[:, 1] * grid_h
-        
-        y = torch.arange(grid_h, device=anchor_uv.device).view(-1, 1).expand(grid_h, grid_w)
-        x = torch.arange(grid_w, device=anchor_uv.device).view(1, -1).expand(grid_h, grid_w)
-        
-        dist_sq = (x.unsqueeze(0) - center_x.view(-1, 1, 1))**2 + (y.unsqueeze(0) - center_y.view(-1, 1, 1))**2
+        dist_sq = (self.grid_x - center_x.view(-1, 1, 1))**2 + (self.grid_y - center_y.view(-1, 1, 1))**2
         
         # Prevent division by zero and extreme sharpening
         sigma = torch.clamp(self.spatial_sigma, min=0.05, max=1.0)
@@ -313,11 +347,72 @@ class FlowMatchingModel(nn.Module):
         vis_bias = vis_bias.view(B, N_vis)      
         
         state_bias = torch.zeros((B, T_ict), device=anchor_uv.device)
-        full_bias = torch.cat([state_bias, vis_bias], dim=1) 
-        
-        full_bias = full_bias.unsqueeze(1).unsqueeze(1) 
+        return torch.cat([state_bias, vis_bias], dim=1)[:, None, None, :]
+
+    def _generate_spatial_bias(self, anchor_uv: torch.Tensor, T_ict: int, N_vis: int) -> torch.Tensor:
+        B = anchor_uv.size(0)
+        full_bias = self._spatial_bias(anchor_uv, T_ict, N_vis)
         full_bias = full_bias.expand(B, self.num_heads, self.pred_horizon, T_ict + N_vis)
         return full_bias.reshape(B * self.num_heads, self.pred_horizon, T_ict + N_vis)
+
+    def encode_context(self, *, x_rgb, x_ict, ict_mask, x_pcd=None, anchor_uv=None):
+        vis_tokens = self.rgb_embed(x_rgb)
+        batch, n_vis, _ = vis_tokens.shape
+        t_ict = x_ict.size(1)
+        ict_tokens = self.state_proj(x_ict)
+        if self.use_pcd_features and x_pcd is not None and x_pcd.dim() == 4:
+            ict_tokens = ict_tokens + self.pcd_alpha * self.pcd_encoder(x_pcd)
+        ict_tokens = ict_tokens + self.state_pos_emb[:, :t_ict, :]
+        ctx = self.ctx_norm(torch.cat([ict_tokens, vis_tokens], dim=1))
+        vis_pad = torch.zeros((batch, n_vis), dtype=torch.bool, device=x_rgb.device)
+        ctx_pad = torch.cat([~ict_mask, vis_pad], dim=1)
+
+        done_logit = None
+        if not self.use_done_in_flow:
+            ctx_mask_float = (~ctx_pad).float().unsqueeze(-1)
+            global_ctx = (ctx * ctx_mask_float).sum(dim=1) / ctx_mask_float.sum(dim=1).clamp(min=1e-6)
+            done_logit = self.head_done(global_ctx)
+
+        if self.use_region_attn and anchor_uv is not None:
+            bias = self._spatial_bias(anchor_uv, t_ict, n_vis)
+        else:
+            bias = ctx.new_zeros((batch, 1, 1, t_ict + n_vis))
+        cross_attn_bias = bias.masked_fill(ctx_pad[:, None, None, :], float("-inf"))
+        cross_kv = [blk.project_cross_kv(ctx) for blk in self.decoder]
+        return cross_kv, cross_attn_bias, done_logit
+
+    def decode_step(self, x_t, t_emb, cross_kv, cross_attn_bias):
+        q = self.action_proj(x_t) + self.pos_embed.unsqueeze(0) + t_emb.unsqueeze(1)
+        for blk, (k, v) in zip(self.decoder, cross_kv, strict=True):
+            q = blk.forward_cached(q, k, v, cross_attn_bias)
+        return self.head_v(q)
+
+    @staticmethod
+    def ode_time_grid(device, num_inference_steps):
+        dt = 1.0 / num_inference_steps
+        # Match the original Python scalar multiplication before casting each time.
+        times = torch.arange(num_inference_steps, device=device, dtype=torch.float64) * dt
+        return times.to(torch.get_default_dtype()).unsqueeze(1)
+
+    def solve_ode_cached(
+        self, *, x_rgb, x_ict, ict_mask, noise, num_inference_steps,
+        anchor_uv=None, x_pcd=None, t_grid=None,
+    ):
+        """Solve the inference ODE with one context encoding per observation."""
+        cross_kv, cross_attn_bias, done_logit = self.encode_context(
+            x_rgb=x_rgb, x_ict=x_ict, ict_mask=ict_mask, x_pcd=x_pcd, anchor_uv=anchor_uv,
+        )
+        dt = 1.0 / num_inference_steps
+        if t_grid is None:
+            t_grid = self.ode_time_grid(noise.device, num_inference_steps)
+        t_embs = self.time_mlp(t_grid)
+        x_t = noise.clone()
+        # The original MHA computes attention weights with separate matmul and
+        # softmax operations. Match that numerics path throughout integration.
+        with sdpa_kernel(SDPBackend.MATH):
+            for i in range(num_inference_steps):
+                x_t = x_t + self.decode_step(x_t, t_embs[i:i + 1], cross_kv, cross_attn_bias) * dt
+        return x_t, done_logit
 
     def forward(
         self,

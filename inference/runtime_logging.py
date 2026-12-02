@@ -13,10 +13,15 @@ from .diagnostics import RequestTrace, record_request, trace_path
 
 logger = logging.getLogger(__name__)
 _request = ContextVar("humanego_request", default="request=local")
+_done_probability = ContextVar("humanego_done_probability", default=None)
 
 
 def request_tag() -> str:
     return _request.get()
+
+
+def record_done_probability(value: float) -> None:
+    _done_probability.set(value)
 
 
 def message_tag(message) -> str:
@@ -27,15 +32,9 @@ def message_tag(message) -> str:
 
 
 class LoggedSessionWorker(SessionWorker):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, trace_root=None, **kwargs):
+        self.trace_root = trace_root
         super().__init__(*args, **kwargs)
-        config = self.runner.policy.serving_config
-        directory = config.deployment.get("diagnostic_dir")
-        self.trace_root = (
-            f"{directory}/run_{time.time_ns()}_{self.instance_id}"
-            if directory and config.deployment.get("diagnostic_mode") == "full"
-            else None
-        )
 
     def submit(self, message):
         if message.message_type is MessageType.OBSERVATION:
@@ -60,13 +59,15 @@ class LoggedSessionWorker(SessionWorker):
         if message.message_type is not MessageType.OBSERVATION:
             return super()._execute(message)
         token = _request.set(message_tag(message))
+        done_token = _done_probability.set(None)
         started = time.perf_counter()
         logger.info("inference_started %s", request_tag())
         try:
-            root = getattr(self, "trace_root", None)
-            config = self.runner.policy.serving_config if root else None
-            with record_request(root, message, config) as trace:
+            with record_request(self.trace_root, message) as trace:
                 response = super()._execute(message)
+                done_probability = _done_probability.get()
+                if response.message_type is MessageType.ACTION and done_probability is not None:
+                    response.body["done_prob"] = done_probability
                 if trace:
                     if response.message_type is MessageType.ACTION:
                         trace.array(
@@ -96,6 +97,7 @@ class LoggedSessionWorker(SessionWorker):
             )
             raise
         finally:
+            _done_probability.reset(done_token)
             _request.reset(token)
 
 

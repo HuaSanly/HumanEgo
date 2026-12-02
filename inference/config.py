@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
+import re
+from sys import float_info
 from typing import Any
 
 import numpy as np
@@ -22,6 +24,8 @@ class InferenceConfig:
     deployment: dict[str, Any]
     intrinsics: dict[str, Any]
     extrinsics: dict[str, Any]
+    task: str | None = None
+    task_source: Path | None = None
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -39,8 +43,95 @@ def _resolve_path(value: str, source: Path) -> Path:
     return (path if path.is_absolute() else source.parent / path).resolve()
 
 
-def load_config(path: str | Path) -> InferenceConfig:
-    """Load params and calibration templates; paths are relative to params.yaml.
+def _read_task(path: Path, name: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Task config not found: {path}")
+    task = _read_yaml(path)
+    required = {"ckpt", "anchor_key", "object_prompts"}
+    optional = {
+        "name", "description", "object_colors", "grasp_assist", "noise_seed", "noise_path"
+    }
+    missing = required - task.keys()
+    if missing:
+        raise ValueError(
+            f"{path}: missing required task keys: {', '.join(sorted(missing))}"
+        )
+    unknown = task.keys() - required - optional
+    if unknown:
+        raise ValueError(
+            f"{path}: unknown task keys: {', '.join(sorted(map(str, unknown)))}"
+        )
+    if "name" in task and task["name"] != name:
+        raise ValueError(f"{path}: task name {task['name']!r} must match {name!r}")
+    for key in ("object_prompts", "object_colors", "grasp_assist"):
+        if key in task and not isinstance(task[key], dict):
+            raise ValueError(f"{path}: {key} must be a mapping")
+    return task
+
+
+def _is_finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and -float_info.max <= value <= float_info.max
+
+
+def _grasp_assist_settings(settings: Any, prompts: dict[str, str]) -> dict[str, Any]:
+    section = "deployment.grasp_assist"
+    defaults = {
+        "enabled": False,
+        "target_object_key": None,
+        "grasp_threshold": 0.65,
+        "trigger_distance_m": 0.15,
+        "position_gain": 0.8,
+        "max_correction_m": 0.08,
+        "target_offset_cam_m": [0.0, 0.0, 0.0],
+        "approach_ramp_steps": 12,
+        "hold_steps": 6,
+        "release_ramp_steps": 12,
+    }
+    if not isinstance(settings, dict):
+        raise ValueError(f"{section} must be a mapping")
+    if settings.keys() - defaults.keys():
+        raise ValueError(f"{section} has unknown settings")
+    settings = defaults | settings
+    if type(settings["enabled"]) is not bool:
+        raise ValueError(f"{section}.enabled must be a boolean")
+    key = settings["target_object_key"]
+    if key is not None and (not isinstance(key, str) or key not in prompts):
+        raise ValueError(
+            f"{section}.target_object_key must be null or name an object prompt"
+        )
+    threshold = settings["grasp_threshold"]
+    if type(threshold) is not float or not 0 < threshold < 1:
+        raise ValueError(f"{section}.grasp_threshold must be a float in (0, 1)")
+    for name in ("trigger_distance_m", "position_gain", "max_correction_m"):
+        value = settings[name]
+        if not _is_finite_number(value):
+            raise ValueError(f"{section}.{name} must be a finite number")
+        settings[name] = float(value)
+    if settings["trigger_distance_m"] <= 0:
+        raise ValueError(f"{section}.trigger_distance_m must be positive")
+    if not 0 <= settings["position_gain"] <= 1:
+        raise ValueError(f"{section}.position_gain must be in [0, 1]")
+    if settings["max_correction_m"] < 0:
+        raise ValueError(f"{section}.max_correction_m must be non-negative")
+    offset = settings["target_offset_cam_m"]
+    if (
+        not isinstance(offset, (list, tuple))
+        or len(offset) != 3
+        or not all(_is_finite_number(value) for value in offset)
+    ):
+        raise ValueError(
+            f"{section}.target_offset_cam_m must contain three finite numbers"
+        )
+    settings["target_offset_cam_m"] = [float(value) for value in offset]
+    for name in ("approach_ramp_steps", "hold_steps", "release_ramp_steps"):
+        steps = settings[name]
+        if type(steps) is not int or steps < 0:
+            raise ValueError(f"{section}.{name} must be a non-negative integer")
+    return settings
+
+
+def load_config(path: str | Path, *, task: str | None = None) -> InferenceConfig:
+    """Load params and an optional task, resolving paths from the defining YAML.
 
     Null calibration values are allowed for inspection. Call
     validate_runtime_config before constructing any inference models.
@@ -54,12 +145,68 @@ def load_config(path: str | Path) -> InferenceConfig:
 
     policy = dict(values["policy"])
     camera = dict(values["camera"])
-    policy["ckpt"] = str(_resolve_path(policy.get("ckpt"), source))
+    perception = dict(values["perception"])
+    deployment = dict(values["deployment"])
+    ckpt_source = source
+    noise_path_source = source
+    task_name = task if task is not None else values.get("task")
+    task_source = None
+    if task_name is not None:
+        if not isinstance(task_name, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]+", task_name
+        ):
+            raise ValueError(
+                f"{source}: invalid task name {task_name!r}. "
+                "Use letters, digits, '_' or '-'."
+            )
+        tasks_dir = _resolve_path(values.get("tasks_dir", "tasks"), source)
+        task_source = (tasks_dir / f"{task_name}.yaml").resolve()
+        task_cfg = _read_task(task_source, task_name)
+
+        policy["ckpt"] = task_cfg["ckpt"]
+        ckpt_source = task_source
+        perception["anchor_key"] = task_cfg["anchor_key"]
+        perception["object_prompts"] = dict(task_cfg["object_prompts"])
+        if "noise_seed" in task_cfg:
+            policy["noise_seed"] = task_cfg["noise_seed"]
+        if "noise_path" in task_cfg:
+            policy["noise_path"] = task_cfg["noise_path"]
+            noise_path_source = task_source
+        if "object_colors" in task_cfg:
+            rendering = perception.get("rendering", {})
+            if not isinstance(rendering, dict):
+                raise ValueError("perception.rendering must be a mapping")
+            base_colors = rendering.get("object_colors", {})
+            if not isinstance(base_colors, dict):
+                raise ValueError("perception.rendering.object_colors must be a mapping")
+            perception["rendering"] = rendering | {
+                "object_colors": base_colors | task_cfg["object_colors"]
+            }
+        if "grasp_assist" in task_cfg:
+            grasp_assist = deployment.get("grasp_assist", {})
+            if not isinstance(grasp_assist, dict):
+                raise ValueError("deployment.grasp_assist must be a mapping")
+            deployment["grasp_assist"] = grasp_assist | task_cfg["grasp_assist"]
+
+    policy["ckpt"] = str(_resolve_path(policy.get("ckpt"), ckpt_source))
+    policy.setdefault("noise_seed", 0)
+    if type(policy["noise_seed"]) is not int or not 0 <= policy["noise_seed"] < 2**64:
+        raise ValueError("policy.noise_seed must be an integer in [0, 2**64)")
+    if policy.get("noise_path") is not None:
+        policy["noise_path"] = str(
+            _resolve_path(policy["noise_path"], noise_path_source)
+        )
     steps = policy.get("num_inference_steps")
     if type(steps) is not int or steps <= 0:
         raise ValueError(
             f"{source}: policy.num_inference_steps must be a positive integer"
         )
+    for name in ("ode_cache", "cuda_graph"):
+        policy.setdefault(name, True)
+        if type(policy[name]) is not bool:
+            raise ValueError(f"policy.{name} must be a boolean")
+    if policy["cuda_graph"] and not policy["ode_cache"]:
+        raise ValueError("policy.cuda_graph requires policy.ode_cache")
     if camera.get("image_size_hw") != [480, 640]:
         raise ValueError(f"{source}: camera.image_size_hw must be [480, 640]")
 
@@ -76,7 +223,26 @@ def load_config(path: str | Path) -> InferenceConfig:
         if not isinstance(intrinsics.get(side), dict):
             raise ValueError(f"intrinsics.{side} must be a mapping with K")
 
-    perception = values["perception"]
+    erase_arms = perception.setdefault("erase_arms", True)
+    if type(erase_arms) is not bool:
+        raise ValueError("perception.erase_arms must be a boolean")
+    prompts = perception.get("object_prompts")
+    reserved_names = {"arms", "hand", "self", "name", "file", "allow_pickle"}
+    if not isinstance(prompts, dict) or not prompts or any(
+        not isinstance(key, str)
+        or re.fullmatch(r"[A-Za-z0-9_-]+", key) is None
+        or key in reserved_names
+        or not isinstance(prompt, str)
+        or not prompt.strip()
+        for key, prompt in prompts.items()
+    ):
+        raise ValueError(
+            "perception.object_prompts must map object names (letters, digits, '_' or '-') "
+            f"to nonempty prompts; reserved names: {', '.join(sorted(reserved_names))}"
+        )
+    anchor_key = perception.setdefault("anchor_key", "obj1")
+    if not isinstance(anchor_key, str) or anchor_key not in prompts:
+        raise ValueError("perception.anchor_key must name an entry in object_prompts")
     if perception.get("object_update_mode", "continuous") not in (
         "continuous",
         "events",
@@ -111,22 +277,44 @@ def load_config(path: str | Path) -> InferenceConfig:
             if type(perception.get(group, {}).get(key, False)) is not bool:
                 raise ValueError(f"{group}.{key} must be a boolean")
 
-    deployment = dict(values["deployment"])
+    deployment["log_dir"] = str(
+        _resolve_path(deployment.get("log_dir", "runs/inference"), source)
+    )
     if deployment.get("diagnostic_mode", "canvas") not in ("canvas", "full"):
         raise ValueError("deployment.diagnostic_mode must be canvas or full")
     if deployment.get("diagnostic_dir") is not None:
         deployment["diagnostic_dir"] = str(
             _resolve_path(deployment["diagnostic_dir"], source)
         )
+    smoothing = deployment.get("trajectory_smoothing", {})
+    if not isinstance(smoothing, dict):
+        raise ValueError("deployment.trajectory_smoothing must be a mapping")
+    smoothing_defaults = {"enabled": False, "alpha_pos": 0.5, "alpha_rot": 0.5}
+    if smoothing.keys() - smoothing_defaults.keys():
+        raise ValueError("deployment.trajectory_smoothing has unknown settings")
+    smoothing = smoothing_defaults | smoothing
+    if type(smoothing["enabled"]) is not bool:
+        raise ValueError("deployment.trajectory_smoothing.enabled must be a boolean")
+    for name in ("alpha_pos", "alpha_rot"):
+        alpha = smoothing[name]
+        if type(alpha) not in (int, float) or not 0 <= alpha < 1:
+            raise ValueError(f"deployment.trajectory_smoothing.{name} must be in [0, 1)")
+        smoothing[name] = float(alpha)
+    deployment["trajectory_smoothing"] = smoothing
+    deployment["grasp_assist"] = _grasp_assist_settings(
+        deployment.get("grasp_assist", {}), prompts
+    )
 
     return InferenceConfig(
         source=source,
         policy=policy,
         camera=camera,
-        perception=dict(values["perception"]),
+        perception=perception,
         deployment=deployment,
         intrinsics=intrinsics,
         extrinsics=_read_yaml(Path(camera["extrinsics_path"])),
+        task=task_name,
+        task_source=task_source,
     )
 
 
@@ -198,26 +386,36 @@ def validate_runtime_config(config: InferenceConfig) -> None:
     ):
         raise ValueError("HumanEgo deployment requires chunk mode at 30 Hz")
 
-    checkpoint = Path(config.policy["ckpt"])
-    required_files = (
-        checkpoint,
-        checkpoint.parent / "config.json",
-        checkpoint.parent / "dataset_stats.json",
-    )
-    for file in required_files:
+    for file in policy_files(config).values():
         if not file.is_file():
             raise FileNotFoundError(f"Required policy file is missing: {file}")
+
+
+def policy_files(config: InferenceConfig) -> dict[str, Path]:
+    checkpoint = Path(config.policy["ckpt"])
+    files = {
+        "checkpoint": checkpoint,
+        "training_config": checkpoint.parent / "config.json",
+        "dataset_stats": checkpoint.parent / "dataset_stats.json",
+    }
+    if config.policy.get("noise_path") is not None:
+        files["noise"] = Path(config.policy["noise_path"])
+    return files
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config_path", required=True, type=Path)
+    parser.add_argument("--task", type=str, default=None)
     parser.add_argument("--validate-runtime", action="store_true")
     args = parser.parse_args()
-    config = load_config(args.config_path)
+    config = load_config(args.config_path, task=args.task)
     if args.validate_runtime:
         validate_runtime_config(config)
     print(f"Configuration loaded: {config.source}")
+    if config.task is not None:
+        print(f"Task: {config.task}")
+        print(f"Task config: {config.task_source}")
     print(f"Checkpoint: {config.policy['ckpt']}")
     print("Stereo images: RGB uint8, each 640x480")
 

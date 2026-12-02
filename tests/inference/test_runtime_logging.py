@@ -1,6 +1,7 @@
 """Logs describe received requests and actual transport publication boundaries."""
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -8,17 +9,41 @@ import pytest
 
 from lerobot.remote_inference import SessionWorker
 from lerobot.remote_inference.protocol import Envelope, MessageType
-from lerobot.remote_inference.codec import encode_message
+from lerobot.remote_inference.codec import decode_message, encode_message
 from lerobot.transport import ZenohTransport
+from lerobot_policy_humanego import server
 from lerobot_policy_humanego.runtime_logging import (
     LoggedSessionWorker,
     LoggedZenohTransport,
+    record_done_probability,
     request_tag,
 )
 
 
 def message(kind=MessageType.OBSERVATION, body=None):
     return Envelope(kind, "instance", "session", 2, "request-7", body or {})
+
+
+def test_ctrl_c_during_startup_exits_before_creating_worker(tmp_path, caplog):
+    config = SimpleNamespace(
+        deployment={"log_dir": str(tmp_path)}, source=tmp_path / "params.yaml"
+    )
+    server_config = SimpleNamespace(
+        log_level="INFO",
+        deployment="humanego-test",
+        model=SimpleNamespace(repo_or_path="latest.pt", device="cuda"),
+    )
+    with (
+        caplog.at_level(logging.INFO),
+        patch.object(server, "server_config", return_value=server_config),
+        patch.object(server, "init_logging"),
+        patch.object(server, "load_runner", side_effect=KeyboardInterrupt),
+        patch.object(server, "LoggedSessionWorker") as worker,
+    ):
+        server.serve(config)
+    worker.assert_not_called()
+    assert "收到 Ctrl+C，已取消启动" in caplog.text
+    assert "server_initialization_failed" not in caplog.text
 
 
 def test_receive_log_precedes_admission(caplog):
@@ -41,9 +66,29 @@ def test_receive_log_precedes_admission(caplog):
     assert "action_ready" not in caplog.text
 
 
+def test_done_probability_travels_with_the_action_and_is_request_scoped():
+    worker = LoggedSessionWorker.__new__(LoggedSessionWorker)
+    worker.trace_root = None
+    actions = np.zeros((3, 10), np.float32)
+
+    def execute(self, request):
+        if "done_prob" in request.body:
+            record_done_probability(request.body["done_prob"])
+        return request.reply(MessageType.ACTION, {"canonical_actions": actions})
+
+    with patch.object(SessionWorker, "_execute", execute):
+        reply = worker._execute(message(body={"done_prob": 0.995}))
+        next_reply = worker._execute(message())
+    decoded = decode_message(encode_message(reply))
+    assert decoded.body["done_prob"] == 0.995
+    np.testing.assert_array_equal(decoded.body["canonical_actions"], actions)
+    assert "done_prob" not in next_reply.body
+
+
 @pytest.mark.parametrize("failed", [False, True])
 def test_context_follows_request_and_is_cleared_on_failure(caplog, failed):
     worker = LoggedSessionWorker.__new__(LoggedSessionWorker)
+    worker.trace_root = None
     response = message(
         MessageType.ACTION, {"canonical_actions": np.zeros((3, 10), np.float32)}
     )

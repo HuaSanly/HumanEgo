@@ -26,8 +26,11 @@ matrices in the CAMERA frame, trajectories come out as EE targets in that frame.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
+import logging
 import os
+import threading
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -47,9 +50,20 @@ from utils.utils_math import (
 
 from .data_types import ObjectState
 
+logger = logging.getLogger(__name__)
+
 
 def _inv(T: np.ndarray) -> np.ndarray:
     return np.linalg.inv(T)
+
+
+@dataclass
+class _ODEGraphState:
+    key: tuple
+    graph: torch.cuda.CUDAGraph
+    inputs: dict[str, torch.Tensor | None]
+    trajectory: torch.Tensor
+    done_logit: torch.Tensor | None
 
 
 class ICTPolicy:
@@ -94,6 +108,12 @@ class ICTPolicy:
         self.base_action_dim = 10 * self.num_hands                 # per hand: pos3 + o6d6 + grasp1
         self.num_inference_steps = cfg.get("num_inference_steps",
                                            tcfg.get("num_inference_steps", 10))
+        self.ode_cache = bool(cfg.get("ode_cache", True))
+        self.cuda_graph = bool(cfg.get("cuda_graph", False))
+        self._ode_graph_state: _ODEGraphState | None = None
+        self._ode_graph_lock = threading.Lock()
+        self._ode_grid_key = None
+        self._ode_grid = None
 
         # ---- architecture flags (these CHANGE which layers exist -> must match the ckpt) ----
         self.use_pcd_features = tcfg.get("use_pcd_features", False)
@@ -141,8 +161,15 @@ class ICTPolicy:
 
         # Fixed noise -> deterministic action per call (resample for a stochastic policy).
         self.noise = torch.randn(1, self.pred_horizon, self.action_dim, device=device)
-        print(f"[ICTPolicy] loaded {ckpt_path} | hands={self.num_hands} ict_dim={self.ict_dim} "
-              f"frame={self.frame_mode} region_attn={self.use_region_attn} steps={self.num_inference_steps}")
+        logger.debug(
+            "ICTPolicy loaded %s | hands=%d ict_dim=%d frame=%s region_attn=%s steps=%d",
+            ckpt_path,
+            self.num_hands,
+            self.ict_dim,
+            self.frame_mode,
+            self.use_region_attn,
+            self.num_inference_steps,
+        )
 
     # ================================================================
     # Geometry helpers
@@ -268,6 +295,66 @@ class ICTPolicy:
     # ================================================================
     # Flow-matching inference
     # ================================================================
+    def _capture_ode_graph(self, inputs, key):
+        # Inference-mode tensors cannot be mutated by copies issued outside that mode.
+        # Capture and replay both use ordinary tensors and disable autograd.
+        with torch.inference_mode(False), torch.no_grad():
+            device = inputs["x_rgb"].device
+            static_inputs = {
+                name: value.clone() if value is not None else None
+                for name, value in inputs.items()
+            }
+            grid_key = (device, self.num_inference_steps, torch.get_default_dtype())
+            if self._ode_grid_key != grid_key:
+                self._ode_grid = self.model.ode_time_grid(device, self.num_inference_steps)
+                self._ode_grid_key = grid_key
+
+            def solve():
+                return self.model.solve_ode_cached(
+                    **static_inputs, num_inference_steps=self.num_inference_steps,
+                    t_grid=self._ode_grid,
+                )
+
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    solve()
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                trajectory, done_logit = solve()
+        return _ODEGraphState(key, graph, static_inputs, trajectory, done_logit)
+
+    @staticmethod
+    def _replay_ode_graph(state, inputs):
+        with torch.inference_mode(False), torch.no_grad():
+            for name, value in inputs.items():
+                if value is not None:
+                    state.inputs[name].copy_(value)
+            state.graph.replay()
+            # Copy before releasing the replay lock so the next request can reuse the buffers.
+            done_logit = state.done_logit
+            return state.trajectory.cpu(), done_logit.cpu() if done_logit is not None else None
+
+    def _solve_ode_graph(self, inputs):
+        input_specs = tuple(
+            (x.device, x.shape, x.dtype, x.stride()) if x is not None else None
+            for x in inputs.values()
+        )
+        key = (
+            self.model, self.num_inference_steps, threading.current_thread(),
+            torch.get_default_dtype(), torch.is_autocast_enabled("cuda"),
+            torch.get_autocast_dtype("cuda"), input_specs,
+        )
+        with self._ode_graph_lock, torch.cuda.device(inputs["x_rgb"].device):
+            state = self._ode_graph_state
+            if state is None or state.key != key:
+                self._ode_graph_state = None
+                state = self._capture_ode_graph(inputs, key)
+                self._ode_graph_state = state
+            return self._replay_ode_graph(state, inputs)
+
     @torch.no_grad()
     def infer(
         self,
@@ -282,14 +369,25 @@ class ICTPolicy:
             traj: {side: (pos(K,3), o6d(K,6), grasp(K,))} in the REFERENCE frame.
             done_prob: scalar in [0,1] — policy's "task finished" estimate.
         """
-        x_t = self.noise.clone()
-        dt = 1.0 / self.num_inference_steps
-        out = None
-        for i in range(self.num_inference_steps):                  # forward Euler ODE integration
-            t = torch.full((1, 1), i * dt, device=self.device)
-            out = self.model(x_rgb=x_rgb, x_ict=x_ict, ict_mask=ict_mask,
-                             x_t=x_t, t=t, anchor_uv=anchor_uv)
-            x_t = x_t + out["v_pred"] * dt
+        if self.ode_cache:
+            inputs = dict(x_rgb=x_rgb, x_ict=x_ict, ict_mask=ict_mask,
+                          anchor_uv=anchor_uv, noise=self.noise)
+            if self.cuda_graph and torch.device(self.device).type == "cuda":
+                x_t, done_logit = self._solve_ode_graph(inputs)
+            else:
+                x_t, done_logit = self.model.solve_ode_cached(
+                    **inputs, num_inference_steps=self.num_inference_steps,
+                )
+        else:
+            x_t = self.noise.clone()
+            dt = 1.0 / self.num_inference_steps
+            out = None
+            for i in range(self.num_inference_steps):                  # forward Euler ODE integration
+                t = torch.full((1, 1), i * dt, device=self.device)
+                out = self.model(x_rgb=x_rgb, x_ict=x_ict, ict_mask=ict_mask,
+                                 x_t=x_t, t=t, anchor_uv=anchor_uv)
+                x_t = x_t + out["v_pred"] * dt
+            done_logit = out.get("done_logit")
 
         a = x_t[0].cpu().numpy()  # (K, action_dim)
 
@@ -298,7 +396,7 @@ class ICTPolicy:
             done_prob = float(1.0 / (1.0 + np.exp(-a[:, -1].mean())))
             a = a[:, :-1]
         else:
-            done_prob = float(1.0 / (1.0 + np.exp(-out["done_logit"][0, 0].cpu().item())))
+            done_prob = float(1.0 / (1.0 + np.exp(-done_logit[0, 0].cpu().item())))
 
         def sig(z):
             return 1.0 / (1.0 + np.exp(-z))

@@ -8,26 +8,30 @@ import cv2
 import numpy as np
 import yaml
 
+from lerobot_policy_humanego.config import load_config
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--params", type=Path, required=True)
+    parser.add_argument("--task", type=str, default=None)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--frame", type=int, default=100)
     args = parser.parse_args()
+    config = load_config(args.params, task=args.task)
     source = json.loads(args.source.read_text())
     folder = args.output.resolve()
     folder.mkdir(parents=True, exist_ok=True)
-    params = yaml.safe_load(args.params.read_text())
-    params["policy"]["ckpt"] = str(
-        (args.params.resolve().parent / params["policy"]["ckpt"]).resolve()
-    )
-    params["camera"].update(
-        intrinsics_path="intrinsics.yaml", extrinsics_path="extrinsics.yaml"
-    )
-    params["perception"]["erase_prompt"] = "human arms . human hands ."
-    params["deployment"]["name"] = "humanego-recording-validation"
+    params = {
+        "policy": config.policy,
+        "camera": config.camera | {
+            "intrinsics_path": "intrinsics.yaml",
+            "extrinsics_path": "extrinsics.yaml",
+        },
+        "perception": config.perception | {"erase_prompt": "human arms . human hands ."},
+        "deployment": config.deployment | {"name": "humanego-recording-validation"},
+    }
     (folder / "params.yaml").write_text(yaml.safe_dump(params, sort_keys=False))
     cam = source["cameras"]
     h, w = 480, 640

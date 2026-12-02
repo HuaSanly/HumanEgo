@@ -2,9 +2,10 @@
 
 ## 连接与会话
 
-- 使用官方 LeRobot remote inference，revision `5517a326eeb9b457cfe07d59b9bfdf291799c8d9`，传输为 Zenoh；服务端监听地址、deployment 和语义标识以部署包 `server.yaml` 为准。默认监听 `tcp/0.0.0.0:7447`；客户端连接 `tcp/<服务端局域网IP>:7447`，不能将 `0.0.0.0` 作为目标地址。
+- 使用官方 LeRobot remote inference，revision `5517a326eeb9b457cfe07d59b9bfdf291799c8d9`，传输为 Zenoh。服务端监听地址与 deployment 由 `cfg/inference/params.yaml` 设置。默认监听 `tcp/0.0.0.0:7447`，客户端连接 `tcp/<服务端局域网IP>:7447`。
 - 默认 deployment：`humanego-pick-cube-anchor`；robot type：`humanego_brx`；语义标识：`humanego.right-ee.left-rectified-optical.m.row-major-rotation6d.continuous-grasp.v1`。
 - 支持普通 `chunk` 模式，30 Hz；不启用 RTC 或语言。连接后通过官方 discovery/admission 校验 feature、语义、模式和动作间隔，再开始发送观测。
+- 若客户端显式固定 `expected_artifact`，使用本次启动日志快照中的 `artifact_identity`。
 - 每个 episode 开始时 reset。reset 清空服务端场景和固定参考；旧 generation 的请求和结果不能用于新 episode。使用官方 runtime 处理请求、动作块补货和过期结果。
 
 ## 观测与动作
@@ -38,4 +39,4 @@ BRX 右臂 EE 原点约定为两夹爪接触点的抓取中心。EE 轴向与模
 
 ## episode 约束
 
-头部、躯干、底盘在 episode 内保持静止。默认事件模式下未抓取物体保持静止；外力移动后应 reset 重新初始化。服务端返回无效或过期结果时不得执行该结果；停止、超时及动作耗尽由客户端控制流程处理。`done` 仅供服务端诊断，不作为网络动作字段。
+头部、躯干、底盘在 episode 内保持静止。默认事件模式下未抓取物体保持静止；外力移动后应 reset 重新初始化。服务端返回无效或过期结果时不得执行该结果；停止、超时及动作耗尽由客户端控制流程处理。每条 ACTION 回复在动作张量之外携带 `done_prob`，这是当前观测对应的动作块完成概率，范围为 `[0,1]`。客户端执行完达到阈值的末块中仍有效的动作后结束该轮。

@@ -108,16 +108,19 @@ class Segmentation:
             device_type=torch.device(self.device).type, dtype=getattr(torch, precision)
         )
 
-    def segment(self, rgb, object_prompts, erase_prompt, object_boxes=None):
+    def segment(self, rgb, object_prompts, erase_prompt=None, object_boxes=None):
+        if not object_prompts and erase_prompt is None and not object_boxes:
+            return {}
+
         import torch
 
+        prompts = dict(object_prompts)
+        if erase_prompt is not None:
+            prompts["arms"] = erase_prompt
         trace = current_trace()
         with torch.inference_mode():
-            with self._autocast(self.sam_precision):
-                self.sam.set_image(rgb)
             masks = {}
             box_groups = {}
-            prompts = {**object_prompts, "arms": erase_prompt}
             for key, scores, predicted_boxes in self._detect(rgb, prompts):
                 prompt = prompts[key]
                 keep = scores > self.threshold
@@ -163,7 +166,7 @@ class Segmentation:
                             "box_xyxy": None if box is None else box.tolist(),
                         },
                     )
-                if box is None:
+                if box is None or not np.size(box):
                     masks[key] = np.zeros(rgb.shape[:2], bool)
                     continue
                 box_groups[key] = np.asarray(box).reshape(-1, 4)
@@ -171,6 +174,7 @@ class Segmentation:
             # for multi-arm detections and one mask per protected object.
             if box_groups:
                 with self._autocast(self.sam_precision):
+                    self.sam.set_image(rgb)
                     result, _, _ = self.sam.predict(
                         box=np.concatenate(list(box_groups.values())),
                         multimask_output=False,
@@ -183,9 +187,6 @@ class Segmentation:
         return masks
 
     def _detect(self, rgb, prompts):
-        from PIL import Image
-
-        image = Image.fromarray(rgb)
         objects = {k: v for k, v in prompts.items() if k != "arms"}
         joint_objects = self.joint_object_detection and len(objects) > 1
         if joint_objects:
@@ -197,7 +198,14 @@ class Segmentation:
                 <= self.model.config.max_text_len
             )
         groups = [objects] if joint_objects else [{k: v} for k, v in objects.items()]
-        groups.append({"arms": prompts["arms"]})
+        if "arms" in prompts:
+            groups.append({"arms": prompts["arms"]})
+        if not groups:
+            return
+
+        from PIL import Image
+
+        image = Image.fromarray(rgb)
         image_inputs = None
         for group in groups:
             text = ""
@@ -366,11 +374,17 @@ class Perception:
         clock=time.monotonic,
     ):
         self.config = config
+        self.placement_key = config.perception["anchor_key"]
+        self.object_keys = tuple(sorted(config.perception["object_prompts"]))
+        # DatasetGen selects the first sorted object as the model anchor.
+        self.model_anchor_key = self.object_keys[0]
         self.stereo = StereoDepthEstimator(config)
         self.segmentation = (
             segmentation if segmentation is not None else Segmentation(config)
         )
-        self.inpainter = inpainter if inpainter is not None else Inpainter(config)
+        self.inpainter = inpainter
+        if self.inpainter is None and config.perception.get("erase_arms", True):
+            self.inpainter = Inpainter(config)
         self.clock = clock
         self.masks = None
         self.diagnostics = {}
@@ -379,27 +393,30 @@ class Perception:
         self.masks = None
         self.diagnostics = {}
 
-    def observe(self, observation, object_keys=("obj1", "obj2"), scene=None):
+    def observe(self, observation, object_keys=None, scene=None):
         """The original stereo and segmentation share one capture, before inpainting."""
         start = time.perf_counter()
-        prompts = {
-            key: self.config.perception["object_prompts"][key] for key in object_keys
-        }
-        boxes = (
-            None
-            if scene is None
-            else {
-                key: self._object_box(obj)
-                for key, obj in scene.objects.items()
-                if key not in object_keys
+        erase_arms = self.config.perception.get("erase_arms", True)
+        if object_keys is None:
+            object_keys = self.object_keys
+        masks = {}
+        if erase_arms or object_keys:
+            prompts = {
+                key: self.config.perception["object_prompts"][key] for key in object_keys
             }
-        )
-        masks = self.segmentation.segment(
-            observation.frame.left_rgb,
-            prompts,
-            self.config.perception["erase_prompt"],
-            **({"object_boxes": boxes} if boxes is not None else {}),
-        )
+            boxes = None
+            if erase_arms and scene is not None:
+                boxes = {
+                    key: self._object_box(obj)
+                    for key, obj in scene.objects.items()
+                    if key not in object_keys
+                }
+            masks = self.segmentation.segment(
+                observation.frame.left_rgb,
+                prompts,
+                self.config.perception["erase_prompt"] if erase_arms else None,
+                **({"object_boxes": boxes} if boxes is not None else {}),
+            )
         self.masks = masks
         trace = current_trace()
         if trace:
@@ -424,6 +441,7 @@ class Perception:
             if trace:
                 trace.arrays("stereo/object_points.npz", **points)
         self.diagnostics = {
+            "arm_erasure_enabled": erase_arms,
             "localized_objects": list(object_keys),
             "valid_points": {k: len(v) for k, v in points.items()},
             "mask_pixels": {k: int(v.sum()) for k, v in masks.items()},
@@ -450,16 +468,19 @@ class Perception:
         from preprocess.OrientAnything import estimate_frame_pca1
 
         objects = {}
-        for key in ("obj1", "obj2"):
+        for key in self.object_keys:
             pts = points.get(key, [])
             if len(pts) < 8:
                 continue
-            anchor = objects.get("obj1") or (existing or {}).get("obj1")
-            if key == "obj2" and anchor is None:
+            is_anchor = key == self.model_anchor_key
+            anchor = objects.get(self.model_anchor_key) or (existing or {}).get(
+                self.model_anchor_key
+            )
+            if not is_anchor and anchor is None:
                 continue
             T, _ = estimate_frame_pca1(
                 pts,
-                is_anchor=key == "obj1",
+                is_anchor=is_anchor,
                 anchor_center_cam=None if anchor is None else anchor.T_in_cam[:3, 3],
             )
             if not np.isfinite(T).all() or not np.allclose(
@@ -472,7 +493,7 @@ class Perception:
 
     def initialize_scene(self, observation: Observation) -> SceneState:
         objects = self._locate(self.observe(observation))
-        missing = {"obj1", "obj2"} - objects.keys()
+        missing = set(self.object_keys) - objects.keys()
         if missing:
             raise ValueError(
                 f"Cannot initialize scene: missing valid metric objects {sorted(missing)}; {self.diagnostics}"
@@ -483,10 +504,11 @@ class Perception:
         )
         scene = SceneState(
             objects,
-            deepcopy(objects["obj1"]),
+            deepcopy(objects[self.model_anchor_key]),
             hand,
             observation.robot.gripper,
             last_seen={key: now for key in objects},
+            model_anchor_key=self.model_anchor_key,
         )
         self._associate(scene, now)
         logger.info("Scene initialized: fixed reference copied; %s", self.diagnostics)
@@ -516,6 +538,9 @@ class Perception:
             )
         else:
             points = self.observe(observation)
+        if scene.latched_object is not None:
+            # Other objects use the held object's propagated position for orientation.
+            points.pop(scene.latched_object, None)
         visible = self._locate(points, scene.objects)
         for key, obj in visible.items():
             if key != scene.latched_object:
@@ -530,22 +555,22 @@ class Perception:
                 raise ValueError(f"{key}: visual localization expired after {ttl}s")
         return scene
 
-    @staticmethod
-    def _associate(scene, now, require_fresh=True):
+    def _associate(self, scene, now, require_fresh=True):
         if scene.latched_object is not None or scene.gripper <= 0.5:
             return
         # Event mode assumes stationary unheld objects; pending relocation is untrusted.
-        if (
-            "obj2" not in scene.relocalization_started
-            and (not require_fresh or scene.last_seen["obj2"] == now)
-            and np.linalg.norm(
-                scene.objects["obj2"].T_in_cam[:3, 3] - scene.hand_in_cam[:3, 3]
-            )
-            < 0.20
-        ):
-            scene.latched_object = "obj2"
+        distances = {
+            key: np.linalg.norm(obj.T_in_cam[:3, 3] - scene.hand_in_cam[:3, 3])
+            for key, obj in scene.objects.items()
+            if key != self.placement_key
+            and key not in scene.relocalization_started
+            and (not require_fresh or scene.last_seen[key] == now)
+        }
+        closest = min(distances, key=distances.get, default=None)
+        if closest is not None and distances[closest] < 0.20:
+            scene.latched_object = closest
             scene.T_object_in_hand = (
-                np.linalg.inv(scene.hand_in_cam) @ scene.objects["obj2"].T_in_cam
+                np.linalg.inv(scene.hand_in_cam) @ scene.objects[closest].T_in_cam
             )
 
     def erase_arms(self, frame: StereoFrame) -> np.ndarray:
@@ -554,9 +579,20 @@ class Perception:
                 "Scene measurement must precede inpainting for this capture"
             )
         bgr = cv2.cvtColor(frame.left_rgb, cv2.COLOR_RGB2BGR)
-        protected = self.masks["obj1"] | self.masks["obj2"]
-        mask = self.masks["arms"] & ~protected
         trace = current_trace()
+        if not self.config.perception.get("erase_arms", True):
+            if trace:
+                trace.json(
+                    "lama/status.json",
+                    {"requested": False, "reason": "arm_erasure_disabled"},
+                )
+            self.diagnostics["inpainting"] = "disabled"
+            return bgr
+
+        if self.inpainter is None:
+            self.inpainter = Inpainter(self.config)
+        protected = np.logical_or.reduce([self.masks[key] for key in self.object_keys])
+        mask = self.masks["arms"] & ~protected
         if trace:
             trace.image("masks/protected_objects.png", protected.astype(np.uint8) * 255)
             trace.image("masks/arms_to_erase.png", mask.astype(np.uint8) * 255)

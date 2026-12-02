@@ -123,6 +123,69 @@ def test_joint_dino_captions_over_text_limit_use_separate_forwards():
     assert engine.processor.images_prepared == 1
 
 
+@pytest.mark.parametrize("has_box", [False, True])
+def test_segmentation_without_arm_prompt_only_detects_objects(has_box):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import torch
+    from lerobot_policy_humanego.perception import Segmentation
+
+    engine = Segmentation.__new__(Segmentation)
+    engine.joint_object_detection = True
+    engine.dino_precision = engine.sam_precision = "float32"
+    engine.device = "cpu"
+    engine.threshold = 0.3
+    engine.processor = Mock()
+    engine.processor.return_value.to.return_value = {
+        "pixel_values": torch.zeros(1),
+        "pixel_mask": torch.ones(1),
+    }
+    engine.model = Mock(
+        return_value=SimpleNamespace(
+            logits=torch.tensor([[[10.0 if has_box else -10.0]]]),
+            pred_boxes=torch.tensor([[[0.5, 0.5, 0.4, 0.4]]]),
+        )
+    )
+    engine.sam = Mock()
+    engine.sam.predict.return_value = np.ones((1, 1, 8, 8), bool), None, None
+
+    rgb = np.zeros((8, 8, 3), np.uint8)
+    masks = engine.segment(rgb, {"obj1": "blue"}, None)
+    assert set(masks) == {"obj1"}
+    assert bool(masks["obj1"].any()) is has_box
+    assert engine.processor.call_args.kwargs["text"] == "blue . "
+    engine.model.assert_called_once()
+    if has_box:
+        engine.sam.set_image.assert_called_once_with(rgb)
+        engine.sam.predict.assert_called_once()
+    else:
+        engine.sam.set_image.assert_not_called()
+        engine.sam.predict.assert_not_called()
+
+
+def test_segmentation_without_prompts_or_boxes_skips_dino_and_sam():
+    from unittest.mock import Mock, patch
+    from lerobot_policy_humanego.perception import Segmentation
+
+    engine = Segmentation.__new__(Segmentation)
+    engine.joint_object_detection = True
+    engine.processor = Mock()
+    engine.model = Mock()
+    engine.sam = Mock()
+    rgb = np.zeros((8, 8, 3), np.uint8)
+
+    with patch("PIL.Image.fromarray") as to_pil:
+        assert engine.segment(rgb, {}) == {}
+        assert list(engine._detect(rgb, {})) == []
+        masks = engine.segment(rgb, {}, object_boxes={"obj1": np.empty((0, 4))})
+        assert not masks["obj1"].any()
+    to_pil.assert_not_called()
+    engine.processor.assert_not_called()
+    engine.model.assert_not_called()
+    engine.sam.set_image.assert_not_called()
+    engine.sam.predict.assert_not_called()
+
+
 def test_metric_stereo_and_reverse_consistency():
     estimator = StereoDepthEstimator(config())
     rng = np.random.default_rng(91)
@@ -165,16 +228,18 @@ class EmptyEngine:
         raise AssertionError("Empty mask must skip LaMa")
 
 
-def scene_perception():
+def scene_perception(placement_key="obj1"):
     now = [0.0]
+    cfg = config()
+    cfg.perception["anchor_key"] = placement_key
     perception = Perception(
-        config(), segmentation=object(), inpainter=EmptyEngine(), clock=lambda: now[0]
+        cfg, segmentation=object(), inpainter=EmptyEngine(), clock=lambda: now[0]
     )
     objects = {
         "obj1": ObjectState(pose(-0.3), np.zeros((8, 3), np.float32)),
         "obj2": ObjectState(pose(0), np.zeros((8, 3), np.float32)),
     }
-    perception.observe = lambda obs: None
+    perception.observe = lambda obs: {}
     perception._locate = lambda pts, existing=None: deepcopy(objects)
     return perception, objects, now
 
@@ -221,6 +286,21 @@ def test_non_grasped_anchor_can_never_latch():
     p, objects, _ = scene_perception()
     scene = p.initialize_scene(observation(x=-0.3, gripper=1))
     assert scene.latched_object is None
+
+
+def test_placement_key_can_differ_from_model_anchor():
+    p, _, now = scene_perception(placement_key="obj2")
+    scene = p.initialize_scene(observation(gripper=1))
+    assert scene.model_anchor_key == "obj1"
+    assert scene.latched_object is None
+    fixed = scene.reference_anchor.T_in_cam.copy()
+    now[0] = 0.1
+    scene = p.update_scene(observation(x=-0.3, gripper=1), scene)
+    assert scene.latched_object == "obj1"
+    now[0] = 0.2
+    scene = p.update_scene(observation(x=-0.2, gripper=1), scene)
+    assert scene.objects["obj1"].T_in_cam[0, 3] == pytest.approx(-0.2)
+    np.testing.assert_array_equal(scene.reference_anchor.T_in_cam, fixed)
 
 
 def test_empty_arm_mask_and_render_axis():
@@ -344,6 +424,107 @@ def test_event_masks_use_current_projection_without_depth_or_object_detection():
         "obj2",
     }
     p.stereo.estimate.assert_not_called()
+
+
+def test_disabled_arm_erasure_keeps_event_localization_and_rendering():
+    from itertools import product
+    from unittest.mock import Mock, patch
+
+    cfg = config()
+    cfg.perception.update(erase_arms=False, object_update_mode="events")
+    del cfg.perception["erase_prompt"]
+    del cfg.perception["lama"]
+    segmentation = Mock()
+    with patch("lerobot_policy_humanego.perception.Inpainter") as inpainter:
+        p = Perception(cfg, segmentation=segmentation)
+    inpainter.assert_not_called()
+    assert p.inpainter is None
+    obs = observation()
+    with pytest.raises(
+        RuntimeError, match="Scene measurement must precede inpainting"
+    ):
+        p.erase_arms(obs.frame)
+
+    masks = {key: np.ones((480, 640), bool) for key in ("obj1", "obj2")}
+    segmentation.segment.return_value = masks
+    corners = np.array(list(product((-0.03, 0.03), (-0.02, 0.02), (-0.01, 0.01))))
+    p.stereo.estimate = Mock(return_value=object())
+    p.stereo.points_from_mask = Mock(
+        side_effect=[
+            corners + [-0.3, 0, 0.8],
+            corners + [0, 0, 0.8],
+            corners + [0.25, 0, 0.8],
+        ]
+    )
+    scene = p.initialize_scene(obs)
+    segmentation.segment.assert_called_once_with(
+        obs.frame.left_rgb, cfg.perception["object_prompts"], None
+    )
+    p.stereo.estimate.assert_called_once_with(obs.frame)
+    assert set(p.masks) == {"obj1", "obj2"}
+
+    segmentation.segment.reset_mock()
+    p.stereo.estimate.reset_mock()
+    obs = observation(gripper=1)
+    left_rgb = np.full_like(obs.frame.left_rgb, [17, 31, 79])
+    obs = Observation(StereoFrame(left_rgb, obs.frame.right_rgb), obs.robot)
+    scene = p.update_scene(obs, scene)
+    assert scene.latched_object == "obj2"
+    segmentation.segment.assert_not_called()
+    p.stereo.estimate.assert_not_called()
+    assert p.masks == {}
+    clean = p.erase_arms(obs.frame)
+    np.testing.assert_array_equal(clean, obs.frame.left_rgb[..., ::-1])
+    assert p.diagnostics["inpainting"] == "disabled"
+    assert p.diagnostics["arm_erasure_enabled"] is False
+
+    rendering = {}
+    canvas = render_scene(clean, scene, p.stereo.K, diagnostics=rendering)
+    np.testing.assert_array_equal(canvas[0, 0], [79, 31, 17])
+    assert np.any(canvas != [79, 31, 17])
+    assert rendering["hand"]["points_drawn"] == 24
+    assert rendering["obj1"]["points_drawn"] == 8
+    assert rendering["obj2"]["points_drawn"] == 8
+
+    obs = observation(x=0.2)
+    segmentation.segment.return_value = {"obj2": masks["obj2"]}
+    scene = p.update_scene(obs, scene)
+    segmentation.segment.assert_called_once_with(
+        obs.frame.left_rgb, {"obj2": cfg.perception["object_prompts"]["obj2"]}, None
+    )
+    p.stereo.estimate.assert_called_once_with(obs.frame)
+    assert scene.latched_object is None
+    assert not scene.relocalization_started
+    assert scene.objects["obj2"].T_in_cam[0, 3] == pytest.approx(0.25)
+
+
+def test_startup_probe_without_arm_erasure_only_warms_object_segmentation():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import torch
+    from lerobot_policy_humanego.processor_humanego import HumanEgoPerceptionStep
+
+    cfg = config()
+    cfg.perception["erase_arms"] = False
+    del cfg.perception["erase_prompt"]
+    # The probe must not even read an inpainter attribute when disabled.
+    segmentation = Mock()
+    step = HumanEgoPerceptionStep(cfg)
+    step.processor = SimpleNamespace(
+        config=cfg, perception=SimpleNamespace(segmentation=segmentation)
+    )
+    transition = {
+        "observation": {"observation.state": torch.zeros((1, 10))},
+        "complementary_data": {"task": ["warmup"]},
+    }
+
+    result = step(transition)
+    assert result["observation"] == {"observation.humanego.startup_probe": True}
+    segmentation.segment.assert_called_once()
+    rgb, prompts, erase_prompt = segmentation.segment.call_args.args
+    assert rgb.shape == (480, 640, 3) and rgb.dtype == np.uint8 and not rgb.any()
+    assert prompts == cfg.perception["object_prompts"]
+    assert erase_prompt is None
 
 
 @pytest.mark.parametrize(

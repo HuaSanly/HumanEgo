@@ -8,28 +8,25 @@ from pathlib import Path
 import time
 
 import cv2
-import draccus
 import numpy as np
 import torch
 from lerobot.inference import ObservationSnapshot, ExecutionMode
-from lerobot.remote_inference import load_deployment, ServerConfig
-from lerobot.utils import register_third_party_plugins
+from lerobot_policy_humanego.config import load_config
+from lerobot_policy_humanego.server import load_runner, server_config
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--config_path", type=Path, required=True)
     parser.add_argument("--observation", type=Path, required=True)
     parser.add_argument("--requests", type=int, default=5)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, force=True)
-    register_third_party_plugins()
-    with (args.bundle / "server.yaml").open() as f:
-        cfg = draccus.load(ServerConfig, f)
-    cfg.model.repo_or_path = str(args.bundle.resolve())
+    config = load_config(args.config_path)
+    cfg = server_config(config)
     start = time.perf_counter()
-    runner, identity = load_deployment(cfg)
+    runner, identity = load_runner(config, cfg)
     torch.cuda.synchronize()
     initialization = time.perf_counter() - start
     data = np.load(args.observation)
@@ -81,20 +78,22 @@ def main():
     wrapped = adapter.predict_action_chunk(prepared)[0].cpu().numpy()
     p = adapter.policy
     scene = prepared.scene
+    reference = scene.reference_anchor if p.frame_mode == "anchor_frame" else None
     x = p.prepare_image(prepared.clean_bgr)
     ict, mask = p.build_ict(
         {"right": scene.hand_in_cam},
         {"right": scene.gripper},
         scene.objects,
-        reference_anchor=scene.reference_anchor,
+        anchor_key=scene.model_anchor_key,
+        reference_anchor=reference,
     )
     h, w = prepared.clean_bgr.shape[:2]
-    uv = p.compute_anchor_uv(scene.objects["obj1"], prepared.K, w, h)
+    uv = p.compute_anchor_uv(scene.objects[scene.model_anchor_key], prepared.K, w, h)
     trajectory, done = p.infer(x, ict, mask, uv)
     pos, rot, grasp = trajectory["right"]
     poses = np.stack(
         [
-            p.decode_ee_in_cam(a, b, scene.reference_anchor, adapter.T_align)
+            p.decode_ee_in_cam(a, b, reference, adapter.T_align)
             for a, b in zip(pos, rot)
         ]
     )
@@ -106,7 +105,9 @@ def main():
     assert np.any((wrapped[:, -1] > 0) & (wrapped[:, -1] < 1))
     assert adapter.model is p.model
     assert p.noise is adapter.fixed_noise
-    protected = processor.perception.masks["obj1"] | processor.perception.masks["obj2"]
+    protected = np.logical_or.reduce(
+        [processor.perception.masks[key] for key in scene.objects]
+    )
     cleaned = processor.perception.erase_arms(prepared.frame)
     original = cv2.cvtColor(prepared.frame.left_rgb, cv2.COLOR_RGB2BGR)
     np.testing.assert_array_equal(cleaned[protected], original[protected])

@@ -22,12 +22,15 @@ def _draw_policy_overlay(frame, policy_images, t):
     th = int(tw * 3 / 4)
     y = 8
     for side, x, label in (
-        ("left", 8, "policy input (left, mirrored)"),
+        ("left", 8, "policy input (left)"),
         ("right", width - tw - 8, "policy input (right)"),
     ):
         if side in policy_images:
             inset = frame[y:y + th, x:x + tw]
-            inset[:] = cv2.resize(policy_images[side], (tw, th))
+            image = policy_images[side]
+            if side == "left":
+                image = cv2.flip(image, 1)
+            inset[:] = cv2.resize(image, (tw, th))
             _put(inset, label, (6, 18), 0.45)
             cv2.rectangle(frame, (x, y), (x + tw, y + th), (255, 255, 255), 1)
 

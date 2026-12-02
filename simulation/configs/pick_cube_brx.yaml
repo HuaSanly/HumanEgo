@@ -39,6 +39,7 @@ control:
   max_pos_step: 0.045
   max_rot_step: 0.12
   should_grasp_method: at_idx
+  grasp_latch: true
   grasp_assist:
     enabled: true
     mode: chunk

@@ -47,7 +47,7 @@ control:
     position_gain: 1.0
     max_correction_m: 0.22
     approach_ramp_steps: 14
-    hold_steps: 8
+    hold_steps: 12
     release_ramp_steps: 10
     close_dist_tol: 0.015
     close_rot_tol_deg: 12.0

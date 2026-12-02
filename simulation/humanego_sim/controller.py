@@ -58,6 +58,7 @@ class SimController:
         ga = c.get("grasp_assist", {}) or {}
         self.ga_on = bool(ga.get("enabled", False))
         self.ga_mode = str(ga.get("mode", "skill"))
+        self.ga_chunk_hold_steps = max(1, int(ga.get("hold_steps", 10)))
         self.ga_close_dist = float(ga.get("close_dist_tol", np.inf))
         self.ga_close_rot = np.deg2rad(float(ga.get("close_rot_tol_deg", np.inf)))
         self.ga_refine = bool(ga.get("refine", True))
@@ -227,18 +228,22 @@ class SimController:
             return want_close or self._latch_locked[side]
         return want_close
 
-    def _keep_assisted_chunk(self, side, start_idx):
-        """Keep advancing if a fresh assisted plan would postpone this grasp."""
+    def _keep_assisted_chunk(self, side, start_idx, grasp_open):
+        """Give an open gripper time to reach the active grasp pose."""
         current = self.active_grasp_window[side]
         pending = self.shared_grasp_window[side]
-        if not (self.ga_on and self.ga_mode == "chunk" and self.indexed_grasp and current and pending):
+        if not (self.ga_on and self.ga_mode == "chunk" and self.indexed_grasp and current):
             return False
         idx = self.traj_idx[side]
         close, window_end = current
+        if idx >= min(window_end, len(self.active_traj[side])):
+            return False
+        if grasp_open and idx < close + self.ga_chunk_hold_steps and (idx >= close or pending is None):
+            return True
+        if pending is None:
+            return False
         next_close, next_window_end = pending
-        return idx < min(window_end, len(self.active_traj[side])) and (
-            start_idx >= next_window_end or next_close - start_idx > max(0, close - idx)
-        )
+        return start_idx >= next_window_end or next_close - start_idx > max(0, close - idx)
 
     def _indexed_want_close(self, side, arm, idx, actual):
         gp = self.active_gprob[side]
@@ -448,7 +453,15 @@ class SimController:
         for side, arm in self.arms.items():
             if len(self.shared_traj[side]) > 0:
                 start_idx = min(self.look_ahead_offset, len(self.shared_traj[side]) - 1)
-                if not self._keep_assisted_chunk(side, start_idx):
+                pending_window = self.shared_grasp_window[side]
+                grasp_open = (
+                    self.ga_on and self.ga_mode == "chunk"
+                    and (pending_window is not None or self.active_grasp_window[side] is not None)
+                    and not arm.gripper_cmd_closed()
+                )
+                if grasp_open and pending_window is not None:
+                    start_idx = min(start_idx, max(0, pending_window[0]))
+                if not self._keep_assisted_chunk(side, start_idx, grasp_open):
                     self.active_traj[side] = self.shared_traj[side]
                     self.active_gprob[side] = self.shared_gprob[side]
                     self.active_grasp_window[side] = self.shared_grasp_window[side]

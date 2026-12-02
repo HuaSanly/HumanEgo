@@ -164,3 +164,36 @@ def test_repeated_assisted_replans_do_not_postpone_the_closure_window():
     ctl.tick()
     assert ctl.traj_idx["right"] == 4
     assert not arm.closed
+
+
+def test_lookahead_beyond_hold_starts_at_closure_and_advances_on_replans():
+    arm = MeasuredArm()
+    arm.pose[2] = 0.1
+    ga = {"enabled": True, "mode": "chunk", "close_dist_tol": 0.015, "hold_steps": 12}
+    ctl = SimController({"right": arm}, {
+        "look_ahead_offset": 24, "step_stride": 2, "should_grasp_method": "at_idx",
+        "use_safety_cage": False, "grasp_assist": ga,
+    })
+    ctl.set_geometry("right", {"c": [0, 0, 0]}, np.eye(4))
+    raw = [arm.pose.copy() for _ in range(40)]
+    grasp = np.r_[np.zeros(7), np.ones(33)]
+    poses, aligned, info = assist_grasp_chunk(raw, grasp, np.zeros(3), ga)
+    assert (info["close_idx"], info["hold_end"]) == (7, 19)
+    assert poses[24][2] > 0
+    windows = {"right": (info["close_idx"], info["release_end"])}
+
+    for idx in (7, 9, 11):
+        ctl.update_target({"right": poses}, {"right": aligned}, grasp_windows=windows)
+        ctl.tick()
+        assert ctl.traj_idx["right"] == idx + 2
+        assert arm.commands[-1][2] == pytest.approx(0.0)
+        assert not arm.closed
+
+    arm.pose[2] = 0.01
+    ctl.tick()
+    assert ctl.traj_idx["right"] == 15
+    assert arm.closed
+
+    ctl.tick()
+    assert ctl.traj_idx["right"] == 26
+    assert arm.closed

@@ -75,6 +75,8 @@ DINO、SAM2 和启用时的 LaMa 按固定 Hub revision 从缓存加载。缓存
 
 `deployment.grasp_assist.enabled` 默认是 `false`。开启后，实测夹爪值 `<= 0.5` 且未锁定物体时，服务以动作块内第一个 `grasp >= grasp_threshold`（默认 `0.65`）的点为闭合起点。`target_object_key: null` 选择距该预测末端最近的物体，也可指定 `object_prompts` 中的键，例如 `pick_cube` 的 `obj2` 或 `serve_bread` 的 `obj1`。
 
+`deployment.grasp_assist.estimate_volume_center` 默认是 `true`。抓取辅助会用双目深度自动估计物体的体积中心，用于选择最近物体和计算闭合目标。局部支撑平面及物体高度通过检查时，目标高度取估计顶部高度的一半（`local_support_half_top`），目标离支撑面的高度下限为 8 mm，并补偿可见表面的偏移。支撑面不可靠时，沿视线按物体可见短轴宽度向内偏移（`bbox_ray_fallback`）。可见宽度不足、缺少估计或将此项设为 `false` 时，沿用可见表面中心。估计偏移保存在物体局部坐标系中，`ObjectState.T_in_cam`、`ObjectState.kpts_local` 和策略输入保持原样。
+
 目标手中心为物体中心加 `target_offset_cam_m`，单位为米，坐标系为左目校正光学坐标系。服务用 `T_EE_from_hand` 和闭合起点姿态换算末端目标。距离超过 `trigger_distance_m`（默认 `0.15` m）时跳过；其余情况按 `position_gain`（默认 `0.8`）修正闭合起点，修正向量长度最多为 `max_correction_m`（默认 `0.08` m）。
 
 `approach_ramp_steps`、`hold_steps`、`release_ramp_steps` 默认为 `12 / 6 / 12`。修正量平滑渐入，闭合时稳定末端位置和姿态，随后将两者的残余偏差平滑衰减至原预测。保持步数设为 `0` 时，闭合阶段仅修正闭合点的位置，退出阶段仅衰减位置偏差。抓取辅助在轨迹平滑后执行（避免 EMA 滞后拉偏闭合目标），并沿用模型的夹爪概率和 `done_prob`。应用时记录 `grasp_assist_applied`，`full` 诊断还保存原始的 `output/predicted_ee_actions.npy`、开启平滑时的 `output/smoothed_ee_actions.npy`、辅助后的 `output/assisted_ee_actions.npy` 和 `output/grasp_assist.json`。

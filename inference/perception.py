@@ -387,13 +387,15 @@ class Perception:
             self.inpainter = Inpainter(config)
         self.clock = clock
         self.masks = None
+        self._last_depth = None
         self.diagnostics = {}
 
     def reset(self):
         self.masks = None
+        self._last_depth = None
         self.diagnostics = {}
 
-    def observe(self, observation, object_keys=None, scene=None):
+    def observe(self, observation, object_keys=None, scene=None) -> dict[str, np.ndarray]:
         """The original stereo and segmentation share one capture, before inpainting."""
         start = time.perf_counter()
         erase_arms = self.config.perception.get("erase_arms", True)
@@ -417,12 +419,13 @@ class Perception:
                 self.config.perception["erase_prompt"] if erase_arms else None,
                 **({"object_boxes": boxes} if boxes is not None else {}),
             )
-        self.masks = masks
         trace = current_trace()
         if trace:
             for key, mask in masks.items():
                 trace.image(f"masks/{key}.png", mask.astype(np.uint8) * 255)
         depth = self.stereo.estimate(observation.frame) if object_keys else None
+        self.masks = masks
+        self._last_depth = depth
         if trace:
             if depth is not None:
                 trace.arrays(
@@ -467,6 +470,12 @@ class Perception:
     def _locate(self, points, existing=None):
         from preprocess.OrientAnything import estimate_frame_pca1
 
+        depth = getattr(self, "_last_depth", None)
+        masks = getattr(self, "masks", None)
+        exclude_mask = None
+        if depth is not None and masks:
+            exclude_mask = np.logical_or.reduce(list(masks.values()), axis=0)
+
         objects = {}
         for key in self.object_keys:
             pts = points.get(key, [])
@@ -488,7 +497,20 @@ class Perception:
             ):
                 continue
             local = (pts - T[:3, 3]) @ T[:3, :3]
-            objects[key] = ObjectState(T.astype(np.float32), local.astype(np.float32))
+            pose_f32, local_f32 = T.astype(np.float32), local.astype(np.float32)
+            if depth is None or masks is None or key not in masks:
+                objects[key] = ObjectState(pose_f32, local_f32)
+                continue
+            center_cam, grasp_info = self.stereo.estimate_volume_center(
+                depth, masks[key], pts, T[:3, 3], exclude_mask=exclude_mask
+            )
+            center_local = ((center_cam - T[:3, 3]) @ T[:3, :3]).astype(np.float32)
+            objects[key] = ObjectState(
+                pose_f32,
+                local_f32,
+                grasp_center_local=center_local if np.isfinite(center_local).all() else None,
+                grasp_center_info=grasp_info,
+            )
         return objects
 
     def initialize_scene(self, observation: Observation) -> SceneState:

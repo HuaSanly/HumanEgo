@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -13,6 +14,8 @@ class ObjectState:
 
     T_in_cam: np.ndarray  # (4, 4), object -> camera
     kpts_local: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), np.float32))
+    grasp_center_local: np.ndarray | None = None  # (3,), float32, object frame
+    grasp_center_info: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

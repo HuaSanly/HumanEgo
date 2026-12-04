@@ -238,9 +238,11 @@ def test_grasp_assist_config_defaults_and_normalization(grasp_assist_params):
     path.write_text(yaml.safe_dump(params), encoding="utf-8")
     assert load_config(path).deployment["grasp_assist"] == expected_defaults
     assert expected_defaults["enabled"] is False
+    assert expected_defaults["estimate_volume_center"] is True
 
     configured = {
         "enabled": True,
+        "estimate_volume_center": False,
         "target_object_key": "obj2",
         "trigger_distance_m": 1,
         "position_gain": 1,
@@ -254,6 +256,7 @@ def test_grasp_assist_config_defaults_and_normalization(grasp_assist_params):
     path.write_text(yaml.safe_dump(params), encoding="utf-8")
     settings = load_config(path).deployment["grasp_assist"]
     assert settings == (expected_defaults | configured)
+    assert settings["estimate_volume_center"] is False
     for key in ("trigger_distance_m", "position_gain", "max_correction_m"):
         assert type(settings[key]) is float
     assert all(type(value) is float for value in settings["target_offset_cam_m"])
@@ -265,6 +268,8 @@ def test_grasp_assist_config_defaults_and_normalization(grasp_assist_params):
         (None, "must be a mapping"),
         ({"unexpected": 1}, "unknown settings"),
         ({"enabled": 1}, "enabled"),
+        ({"estimate_volume_center": 1}, "estimate_volume_center must be a boolean"),
+        ({"estimate_volume_center": "true"}, "estimate_volume_center must be a boolean"),
         ({"target_object_key": "missing"}, "target_object_key"),
         ({"target_object_key": ["obj2"]}, "target_object_key"),
         ({"grasp_threshold": 0.0}, "grasp_threshold"),
@@ -375,6 +380,55 @@ def test_grasp_assist_target_and_alignment(
         assisted[:, :3, 3], [target_ee, target_ee / 2, [0, 0, 0]], atol=1e-12
     )
     np.testing.assert_array_equal(assisted[:, :3, :3], poses[:, :3, :3])
+
+
+@pytest.mark.parametrize(
+    ("estimate", "center_local", "target_key", "expected_key", "expected_center", "used"),
+    [
+        (True, [-0.02, 0.04, 0.0], "bread", "bread", [0.02, 0.0, 0.0], True),
+        (True, [-0.02, 0.04, 0.0], None, "bread", [0.02, 0.0, 0.0], True),
+        (False, [-0.02, 0.04, 0.0], None, "plate", [0.04, 0.0, 0.0], False),
+        (False, [-0.02, 0.04, 0.0], "bread", "bread", [0.06, 0.02, 0.0], False),
+        (True, None, "bread", "bread", [0.06, 0.02, 0.0], False),
+        (True, [0.0, 0.0, np.nan], "bread", "bread", [0.06, 0.02, 0.0], False),
+        (True, [0.0, 0.0], "bread", "bread", [0.06, 0.02, 0.0], False),
+    ],
+)
+def test_grasp_assist_uses_volume_center_for_target_and_nearest_object(
+    grasp_assist_settings,
+    estimate,
+    center_local,
+    target_key,
+    expected_key,
+    expected_center,
+    used,
+):
+    _, prepared, _ = adapter_input()
+    scene = prepared.scene
+    bread = scene.objects["bread"]
+    bread.T_in_cam[:2, :2] = [[0, -1], [1, 0]]
+    bread.T_in_cam[:3, 3] = [0.06, 0.02, 0.0]
+    if center_local is not None:
+        bread.grasp_center_local = np.asarray(center_local, dtype=np.float32)
+    bread.grasp_center_info = {"method": "local_support_half_top"}
+    scene.objects["plate"].T_in_cam[:3, 3] = [0.04, 0.0, 0.0]
+    offset = np.array([0.01, 0.0, 0.01])
+    settings = grasp_assist_settings | {
+        "estimate_volume_center": estimate,
+        "target_object_key": target_key,
+        "target_offset_cam_m": offset.tolist(),
+    }
+
+    assisted, meta = _assist_grasp_poses(np.eye(4)[None], [0.9], scene, np.eye(4), settings)
+
+    target_hand = expected_center + offset
+    assert meta["target_object_key"] == expected_key
+    assert meta["volume_center_used"] is used
+    assert meta["volume_center_info"] == (bread.grasp_center_info if used else None)
+    np.testing.assert_allclose(meta["target_hand_pos_cam_m"], target_hand, atol=1e-8)
+    np.testing.assert_allclose(
+        assisted[0, :3, 3], settings["position_gain"] * target_hand, atol=1e-8
+    )
 
 
 @pytest.mark.parametrize(

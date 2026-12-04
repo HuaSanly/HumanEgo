@@ -23,6 +23,19 @@ def _smoothstep(u):
     return u * u * (3.0 - 2.0 * u)
 
 
+def _object_grasp_center_cam(obj, estimate_volume_center):
+    origin = np.asarray(obj.T_in_cam[:3, 3], dtype=np.float64)
+    center_local = getattr(obj, "grasp_center_local", None)
+    if estimate_volume_center and center_local is not None:
+        center_local = np.asarray(center_local, dtype=np.float64)
+        if center_local.shape == (3,):
+            rotation = np.asarray(obj.T_in_cam[:3, :3], dtype=np.float64)
+            pos = rotation @ center_local + origin
+            if np.isfinite(pos).all():
+                return pos, True
+    return origin, False
+
+
 def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
     """Guide the first predicted closure toward an object in the camera frame."""
     if not (
@@ -42,18 +55,23 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
     close_pos = np.asarray(close_pose[:3, 3], dtype=np.float64)
 
     target_key = settings["target_object_key"]
+    estimate_volume_center = settings.get("estimate_volume_center", True)
     if target_key is None:
         target_key = min(
             scene.objects,
             key=lambda key: np.linalg.norm(
-                scene.objects[key].T_in_cam[:3, 3] - close_pos
+                _object_grasp_center_cam(scene.objects[key], estimate_volume_center)[0]
+                - close_pos
             ),
         )
     obj = scene.objects.get(target_key)
     if obj is None:
         return poses, None
 
-    target_hand_pos = np.asarray(obj.T_in_cam[:3, 3], dtype=np.float64) + np.asarray(
+    obj_center_cam, volume_center_used = _object_grasp_center_cam(
+        obj, estimate_volume_center
+    )
+    target_hand_pos = obj_center_cam + np.asarray(
         settings["target_offset_cam_m"], dtype=np.float64
     )
     T_align = np.asarray(T_align, dtype=np.float64)
@@ -119,6 +137,11 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
         "close_idx": close_idx,
         "dist_m": dist_m,
         "correction_cam_m": correction.tolist(),
+        "volume_center_used": volume_center_used,
+        "target_hand_pos_cam_m": target_hand_pos.tolist(),
+        "volume_center_info": getattr(obj, "grasp_center_info", None)
+        if volume_center_used
+        else None,
     }
 
 

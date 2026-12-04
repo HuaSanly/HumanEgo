@@ -1,6 +1,7 @@
 """Rectified metric stereo; measurements always use the original RGB pair."""
 
 from dataclasses import dataclass
+from typing import Any
 
 import cv2
 import numpy as np
@@ -117,3 +118,168 @@ class StereoDepthEstimator:
             mad = np.median(np.abs(z - median))
             points = points[np.abs(z - median) <= max(3 * 1.4826 * mad, 0.01)]
         return points
+
+    def estimate_volume_center(
+        self,
+        depth: StereoDepthResult,
+        mask: np.ndarray,
+        surface_points: np.ndarray,
+        surface_center_cam: np.ndarray,
+        exclude_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Estimate a grasp center from a local support plane or the viewing ray."""
+        p_vis = np.asarray(surface_center_cam, dtype=np.float64)
+        if p_vis.shape != (3,) or not np.isfinite(p_vis).all():
+            return p_vis, {"method": "surface_fallback", "reason": "invalid_center"}
+        distance = np.linalg.norm(p_vis)
+        if not np.isfinite(distance) or distance <= 1e-6:
+            return p_vis, {"method": "surface_fallback", "reason": "invalid_center"}
+        r_hat = p_vis / distance
+
+        mask = np.asarray(mask, dtype=bool)
+        mask_u8 = mask.astype(np.uint8)
+        valid = depth.valid_mask & np.isfinite(depth.depth_m)
+        interior = valid & cv2.erode(mask_u8, np.ones((3, 3), np.uint8)).astype(bool)
+        if np.count_nonzero(interior) < 8:
+            interior = valid & mask
+        y, x = np.nonzero(interior)
+        obj_pts = np.empty((0, 3), dtype=np.float64)
+        if len(y) >= 8:
+            z = depth.depth_m[y, x].astype(np.float64)
+            median = np.median(z)
+            mad = np.median(np.abs(z - median))
+            # Match the depth outlier threshold used by the contour selector.
+            keep = np.abs(z - median) <= max(3 * 1.4826 * mad, 0.01)
+            obj_pts = self._unproject(x[keep], y[keep], z[keep])
+        if len(obj_pts) < 8:
+            obj_pts = np.asarray(surface_points, dtype=np.float64).reshape(-1, 3)
+            obj_pts = obj_pts[np.isfinite(obj_pts).all(axis=1)]
+
+        w_min_m = _visible_short_axis_width(obj_pts, p_vis, r_hat)
+        if w_min_m < 0.008:
+            return p_vis.copy(), {
+                "method": "surface_fallback",
+                "fallback_reason": "degenerate_extent",
+                "w_min_m": w_min_m,
+                "offset_cam_m": [0.0, 0.0, 0.0],
+            }
+
+        outer_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (61, 61))
+        inner_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+        outer = cv2.dilate(mask_u8, outer_kernel)
+        inner = cv2.dilate(mask_u8, inner_kernel)
+        ring = valid & (outer > 0) & (inner == 0) & ~mask
+        if exclude_mask is not None:
+            ring &= ~np.asarray(exclude_mask, dtype=bool)
+        y, x = np.nonzero(ring)
+        if len(y) > 2000:
+            indices = np.linspace(0, len(y) - 1, 2000, dtype=int)
+            y, x = y[indices], x[indices]
+        ring_pts = self._unproject(x, y, depth.depth_m[y, x].astype(np.float64))
+        offset_cam, info = _support_center_offset(
+            ring_pts, obj_pts, p_vis, r_hat, w_min_m
+        )
+        if offset_cam is None:
+            ray_shift = float(np.clip(0.40 * w_min_m, 0.0, 0.025))
+            offset_cam = ray_shift * r_hat
+            info.update(method="bbox_ray_fallback", ray_shift_m=ray_shift)
+        info.update(w_min_m=w_min_m, offset_cam_m=offset_cam.tolist())
+        return p_vis + offset_cam, info
+
+    def _unproject(self, x, y, z):
+        return np.column_stack(
+            (
+                (x - self.K[0, 2]) * z / self.K[0, 0],
+                (y - self.K[1, 2]) * z / self.K[1, 1],
+                z,
+            )
+        )
+
+
+def _visible_short_axis_width(points, p_vis, r_hat):
+    if len(points) < 3:
+        return 0.0
+    offsets = points - p_vis
+    projected = offsets - (offsets @ r_hat)[:, None] * r_hat
+    u_hat = np.cross(r_hat, np.eye(3)[np.argmin(np.abs(r_hat))])
+    u_hat /= np.linalg.norm(u_hat)
+    v_hat = np.cross(r_hat, u_hat)
+    uv = projected @ np.column_stack((u_hat, v_hat))
+    uv -= uv.mean(axis=0)
+    _, eigenvectors = np.linalg.eigh(uv.T @ uv)
+    low, high = np.percentile(uv @ eigenvectors[:, 0], [5, 95])
+    return float(high - low)
+
+
+def _fit_support_plane(points, threshold):
+    rng = np.random.default_rng(0)
+    best_inliers = None
+    best_count = 0
+    for _ in range(120):
+        a, b, c = points[rng.choice(len(points), 3, replace=False)]
+        normal = np.cross(b - a, c - a)
+        length = np.linalg.norm(normal)
+        if length <= 1e-10:
+            continue
+        normal /= length
+        inliers = np.abs(points @ normal - a @ normal) <= threshold
+        count = np.count_nonzero(inliers)
+        if count > best_count:
+            best_inliers, best_count = inliers, count
+    if best_count < 40:
+        return None
+
+    inlier_points = points[best_inliers]
+    center = inlier_points.mean(axis=0)
+    _, _, vh = np.linalg.svd(inlier_points - center, full_matrices=False)
+    normal = vh[-1]
+    return normal, -float(center @ normal)
+
+
+def _support_center_offset(ring_pts, obj_pts, p_vis, r_hat, w_min_m):
+    if len(ring_pts) < 50:
+        return None, {"fallback_reason": "insufficient_ring_points"}
+    threshold = 0.008
+    plane = _fit_support_plane(ring_pts, threshold)
+    if plane is None:
+        return None, {"fallback_reason": "insufficient_plane_inliers"}
+    normal, intercept = plane
+    if normal @ -p_vis < 0:
+        normal, intercept = -normal, -intercept
+
+    residuals = np.abs(ring_pts @ normal + intercept)
+    inliers = residuals[residuals <= threshold]
+    inlier_ratio = len(inliers) / len(ring_pts)
+    if len(inliers) < 40 or inlier_ratio < 0.35:
+        return None, {"fallback_reason": "insufficient_plane_inliers"}
+    median_residual = float(np.median(inliers))
+    normal_component = float(r_hat @ normal)
+    if median_residual > 0.006 or -normal_component < 0.25:
+        return None, {"fallback_reason": "poor_support_plane_quality"}
+
+    h_top = float(np.percentile(obj_pts @ normal + intercept, 85))
+    h_vis = float(p_vis @ normal + intercept)
+    if not (
+        0.30 * w_min_m <= h_top <= 2.0 * w_min_m and h_top >= 0.010 and h_vis > 0.004
+    ):
+        return None, {"fallback_reason": "support_height_out_of_range", "h_top_m": h_top}
+
+    h_target = max(0.5 * h_top, 0.008)
+    down_shift = float(np.clip(h_vis - h_target, 0.0, 0.035))
+    offset_cam = -down_shift * normal
+    r_horiz = r_hat - normal_component * normal
+    horiz_norm = np.linalg.norm(r_horiz)
+    horiz_shift = 0.0
+    if horiz_norm > 1e-4:
+        horiz_shift = float(np.clip(0.20 * h_top, 0.0, 0.010))
+        offset_cam += horiz_shift * (r_horiz / horiz_norm)
+    return offset_cam, {
+        "method": "local_support_half_top",
+        "h_top_m": h_top,
+        "h_vis_m": h_vis,
+        "h_target_m": h_target,
+        "down_shift_m": down_shift,
+        "horiz_shift_m": horiz_shift,
+        "inlier_ratio": inlier_ratio,
+        "plane_residual_m": median_residual,
+    }

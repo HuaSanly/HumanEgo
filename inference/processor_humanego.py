@@ -129,6 +129,21 @@ class HumanEgoProcessor:
             writer.image(f"{stamp}_model_canvas.png", image)
             writer.json(f"{stamp}_model_canvas.json", projection)
         if trace:
+            objects = {}
+            for key, obj in scene.objects.items():
+                entry = {
+                    "T_in_cam": obj.T_in_cam.tolist(),
+                    "kpts_local": obj.kpts_local.tolist(),
+                }
+                center_local = getattr(obj, "grasp_center_local", None)
+                if center_local is not None:
+                    center_cam = obj.T_in_cam[:3, :3] @ center_local + obj.T_in_cam[:3, 3]
+                    entry["grasp_center_local"] = center_local.tolist()
+                    entry["grasp_center_cam"] = center_cam.tolist()
+                center_info = getattr(obj, "grasp_center_info", None)
+                if center_info is not None:
+                    entry["grasp_center_info"] = center_info
+                objects[key] = entry
             trace.json(
                 "scene.json",
                 {
@@ -143,13 +158,7 @@ class HumanEgoProcessor:
                     "gripper": scene.gripper,
                     "last_seen": scene.last_seen,
                     "relocalization_started": scene.relocalization_started,
-                    "objects": {
-                        key: {
-                            "T_in_cam": obj.T_in_cam.tolist(),
-                            "kpts_local": obj.kpts_local.tolist(),
-                        }
-                        for key, obj in scene.objects.items()
-                    },
+                    "objects": objects,
                     "diagnostics": self.perception.diagnostics,
                 },
             )

@@ -77,6 +77,7 @@ def _grasp_assist_settings(settings: Any, prompts: dict[str, str]) -> dict[str, 
     section = "deployment.grasp_assist"
     defaults = {
         "enabled": False,
+        "estimate_volume_center": True,
         "target_object_key": None,
         "grasp_threshold": 0.65,
         "trigger_distance_m": 0.15,
@@ -94,6 +95,8 @@ def _grasp_assist_settings(settings: Any, prompts: dict[str, str]) -> dict[str, 
     settings = defaults | settings
     if type(settings["enabled"]) is not bool:
         raise ValueError(f"{section}.enabled must be a boolean")
+    if type(settings["estimate_volume_center"]) is not bool:
+        raise ValueError(f"{section}.estimate_volume_center must be a boolean")
     key = settings["target_object_key"]
     if key is not None and (not isinstance(key, str) or key not in prompts):
         raise ValueError(

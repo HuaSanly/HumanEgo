@@ -114,6 +114,7 @@ deployment:
     alpha_rot: 0.5
   grasp_assist:
     enabled: false
+    estimate_volume_center: true
     target_object_key: null  # null selects the object nearest the predicted closing EE
     grasp_threshold: 0.65
     trigger_distance_m: 0.15

@@ -13,7 +13,7 @@ from lerobot_policy_humanego.data_types import (
 )
 from lerobot_policy_humanego.perception import Perception
 from lerobot_policy_humanego.rendering import gripper_points, render_scene
-from lerobot_policy_humanego.stereo import StereoDepthEstimator
+from lerobot_policy_humanego.stereo import StereoDepthEstimator, StereoDepthResult
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -206,6 +206,107 @@ def test_metric_stereo_and_reverse_consistency():
     pts = estimator.points_from_mask(result, mask)
     assert len(pts) >= 8
     assert np.max(np.abs(pts[:, 2] - 400 * 0.064 / 24)) < 0.01
+
+
+def tilted_cube_depth(estimator, support_height):
+    """Project a cube's square top and its parallel support into the depth image."""
+    y, x = np.indices((480, 640))
+    fx, fy = estimator.K[0, 0], estimator.K[1, 1]
+    cx, cy = estimator.K[0, 2], estimator.K[1, 2]
+    rays = np.stack(((x - cx) / fx, (y - cy) / fy, np.ones_like(x)), axis=-1)
+    normal = np.array([0.0, -0.6, -0.8])
+    top_center = np.array([0.0, 0.0, 0.8])
+    top_intercept = -float(top_center @ normal)
+    support_intercept = top_intercept + support_height
+    ray_dot = rays @ normal
+    top_depth = -top_intercept / ray_dot
+    top_points = rays * top_depth[..., None]
+    top_offsets = top_points - top_center
+    mask = (np.abs(top_offsets[..., 0]) <= 0.017) & (
+        np.abs(top_offsets @ [0.0, 0.8, -0.6]) <= 0.017
+    )
+    depth_m = np.where(mask, top_depth, -support_intercept / ray_dot).astype(np.float32)
+    depth = StereoDepthResult(
+        estimator.focal_baseline / depth_m, depth_m, np.ones_like(mask)
+    )
+    return depth, mask, top_points[mask], normal, support_intercept
+
+
+@pytest.mark.parametrize("support_height", [0.034, 0.012])
+def test_volume_center_uses_half_top_with_support_clearance(support_height):
+    estimator = StereoDepthEstimator(config())
+    depth, mask, points, normal, intercept = tilted_cube_depth(estimator, support_height)
+    surface_center = points.mean(axis=0)
+
+    center, info = estimator.estimate_volume_center(depth, mask, points, surface_center)
+
+    assert info["method"] == "local_support_half_top"
+    assert info["h_top_m"] == pytest.approx(support_height, abs=1e-6)
+    height = center @ normal + intercept
+    assert height == pytest.approx(max(support_height / 2, 0.008), abs=1e-6)
+    assert height >= 0.008 - 1e-6
+    assert height < surface_center @ normal + intercept
+    horizontal_offset = center - surface_center + info["down_shift_m"] * normal
+    assert np.linalg.norm(horizontal_offset) == pytest.approx(0.20 * support_height)
+    assert horizontal_offset @ normal == pytest.approx(0.0, abs=1e-8)
+
+
+@pytest.mark.parametrize("support_height", [0.0, 0.080], ids=["edge-bleed", "drop-off"])
+def test_volume_center_rejects_implausible_support_heights(support_height):
+    estimator = StereoDepthEstimator(config())
+    depth, mask, points, normal, _ = tilted_cube_depth(estimator, support_height)
+    surface_center = points.mean(axis=0)
+
+    center, info = estimator.estimate_volume_center(depth, mask, points, surface_center)
+
+    assert info["method"] == "bbox_ray_fallback"
+    assert info["fallback_reason"] == "support_height_out_of_range"
+    assert info["h_top_m"] == pytest.approx(support_height, abs=1e-6)
+    if support_height:
+        assert info["h_top_m"] > 2.0 * info["w_min_m"]
+    ray = surface_center / np.linalg.norm(surface_center)
+    shift = min(0.40 * info["w_min_m"], 0.025)
+    assert info["ray_shift_m"] == pytest.approx(shift)
+    np.testing.assert_allclose(center - surface_center, shift * ray, atol=1e-12)
+    assert (center - surface_center) @ normal > -0.025
+
+
+def test_locate_adds_volume_center_without_changing_policy_geometry():
+    from unittest.mock import Mock, patch
+
+    p = Perception(config(), segmentation=Mock(), inpainter=object())
+    depth, mask, surface_points, normal, intercept = tilted_cube_depth(p.stereo, 0.034)
+    key = p.model_anchor_key
+    points = {key: surface_points}
+    baseline = p._locate(points)[key]
+    assert baseline.grasp_center_local is None
+    assert baseline.grasp_center_info is None
+
+    other = next(object_key for object_key in p.object_keys if object_key != key)
+    arms = np.zeros_like(mask)
+    arms[200:230, 270:300] = True
+    other_mask = np.zeros_like(mask)
+    other_mask[250:260, 340:350] = True
+    p.segmentation.segment.return_value = {key: mask, other: other_mask, "arms": arms}
+    p.stereo.estimate = Mock(return_value=depth)
+    p.stereo.points_from_mask = Mock(return_value=surface_points)
+    observed = p.observe(observation(), object_keys=(key,))
+    assert observed[key] is surface_points
+    assert p._last_depth is depth
+    with patch.object(
+        p.stereo, "estimate_volume_center", wraps=p.stereo.estimate_volume_center
+    ) as estimate:
+        obj = p._locate(observed)[key]
+    np.testing.assert_array_equal(
+        estimate.call_args.kwargs["exclude_mask"], mask | other_mask | arms
+    )
+    np.testing.assert_array_equal(obj.T_in_cam, baseline.T_in_cam)
+    np.testing.assert_array_equal(obj.kpts_local, baseline.kpts_local)
+    assert obj.grasp_center_info["method"] == "local_support_half_top"
+    assert obj.grasp_center_local.shape == (3,)
+    assert obj.grasp_center_local.dtype == np.float32
+    center_cam = obj.T_in_cam[:3, :3] @ obj.grasp_center_local + obj.T_in_cam[:3, 3]
+    assert center_cam @ normal + intercept == pytest.approx(0.017, abs=1e-6)
 
 
 @pytest.mark.parametrize("field", ["direction", "rotation", "units", "intrinsics"])
@@ -448,7 +549,9 @@ def test_disabled_arm_erasure_keeps_event_localization_and_rendering():
     masks = {key: np.ones((480, 640), bool) for key in ("obj1", "obj2")}
     segmentation.segment.return_value = masks
     corners = np.array(list(product((-0.03, 0.03), (-0.02, 0.02), (-0.01, 0.01))))
-    p.stereo.estimate = Mock(return_value=object())
+    invalid_depth = np.full((480, 640), np.nan, dtype=np.float32)
+    depth = StereoDepthResult(invalid_depth, invalid_depth, np.isfinite(invalid_depth))
+    p.stereo.estimate = Mock(return_value=depth)
     p.stereo.points_from_mask = Mock(
         side_effect=[
             corners + [-0.3, 0, 0.8],
@@ -473,6 +576,7 @@ def test_disabled_arm_erasure_keeps_event_localization_and_rendering():
     segmentation.segment.assert_not_called()
     p.stereo.estimate.assert_not_called()
     assert p.masks == {}
+    assert p._last_depth is None
     clean = p.erase_arms(obs.frame)
     np.testing.assert_array_equal(clean, obs.frame.left_rgb[..., ::-1])
     assert p.diagnostics["inpainting"] == "disabled"

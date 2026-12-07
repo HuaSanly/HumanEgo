@@ -16,6 +16,9 @@ camera:
   intrinsics_path: intrinsics.yaml
   extrinsics_path: extrinsics.yaml
 perception:
+  split_x_ratio: 0.5
+  shared_context: true
+  split_single_arm: false
   # Stationary unheld objects; release triggers obj2 relocalization.
   object_update_mode: events
   object_ttl_s: 1.0
@@ -97,6 +100,7 @@ perception:
       - 255
       - 0
 deployment:
+  arm_mode: single_right
   log_dir: ../../runs/inference
   log_level: INFO
   action_deadline_s: 30.0
@@ -120,7 +124,10 @@ deployment:
     trigger_distance_m: 0.15
     position_gain: 0.8
     max_correction_m: 0.08
-    target_offset_cam_m: [0.0, 0.0, 0.0]  # metres in the left rectified optical frame
+    target_offset_cam_m: [0.0, 0.0, 0.0]  # shared offset, symmetric across arms
     approach_ramp_steps: 12
     hold_steps: 6
     release_ramp_steps: 12
+    arms:  # explicit offsets use the real left rectified optical frame
+      right: {}
+      left: {}

@@ -9,10 +9,11 @@ from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.inference import ChunkPolicySpec, ExecutionMode
 from scipy.spatial.transform import Rotation, Slerp
 
-from .config import InferenceConfig
+from .config import ARM_SIDES, InferenceConfig, grasp_assist_for_side
 from .configuration_humanego import HumanEgoConfig
 from .data_types import PreparedObservation
 from .diagnostics import current_trace
+from .perception import mirror_pose
 from .policy import ICTPolicy
 from .runtime_logging import record_done_probability, request_tag
 
@@ -163,6 +164,13 @@ def _smooth_ee_poses(poses, measured_ee, *, alpha_pos, alpha_rot):
     return smoothed
 
 
+def _pack_actions(poses, grasp):
+    return np.concatenate(
+        [poses[:, :3, 3], poses[:, :3, :2].reshape(50, 6), grasp.reshape(50, 1)],
+        axis=-1,
+    ).astype(np.float32, copy=False)
+
+
 class HumanEgoPolicy(PreTrainedPolicy):
     config_class = HumanEgoConfig
     name = "humanego"
@@ -217,6 +225,7 @@ class HumanEgoPolicy(PreTrainedPolicy):
         self.T_align = np.asarray(
             serving_config.extrinsics["T_EE_from_hand"], np.float32
         )
+        self.arm_mode = serving_config.deployment.get("arm_mode", "single_right")
         self.grasp_assist = serving_config.deployment.get("grasp_assist", {})
         self.trajectory_smoothing = serving_config.deployment.get(
             "trajectory_smoothing", {}
@@ -242,6 +251,7 @@ class HumanEgoPolicy(PreTrainedPolicy):
     @torch.inference_mode()
     def predict_action_chunk(self, batch, **kwargs):
         start = time.perf_counter()
+        sides = ARM_SIDES[self.arm_mode]
         if isinstance(batch, PreparedObservation):
             prepared = batch
         elif batch.get("observation.humanego.startup_probe") is True:
@@ -255,21 +265,55 @@ class HumanEgoPolicy(PreTrainedPolicy):
                 else None
             )
             prediction, done = self.policy.infer(x_rgb, ict, mask, uv)
-            if not np.isfinite(done) or not all(
+            if not 0.0 <= done <= 1.0 or not all(
                 np.isfinite(value).all() for value in prediction["right"]
             ):
-                raise ValueError("ICTPolicy produced non-finite startup predictions")
+                raise ValueError("ICTPolicy produced non-finite or invalid startup predictions")
             return torch.zeros(
-                (1, 50, 10), device=self.policy.device, dtype=torch.float32
+                (1, 50, 10 * len(sides)), device=self.policy.device, dtype=torch.float32
             )
         else:
             prepared = batch["observation.humanego.prepared"]
-        logger.info("policy_started %s ode_steps=20 prediction_steps=50", request_tag())
-        scene = prepared.scene
+        logger.info(
+            "policy_started %s active_sides=%s ode_steps=20 prediction_steps=50",
+            request_tag(), prepared.active_sides,
+        )
+        chunks = []
+        done_by_side = {}
+        for side in sides:
+            if side in prepared.active_sides:
+                actions, done = self._predict_side(prepared, side)
+            else:
+                actions, done = np.zeros((50, 10), np.float32), 0.0
+            chunks.append(actions)
+            done_by_side[side] = done
+        done = min((done_by_side[side] for side in prepared.active_sides), default=0.0)
+        record_done_probability(done, done_by_side if self.arm_mode == "bimanual" else None)
+        actions = np.concatenate(chunks, axis=-1)
+        grasp = actions[:, 9::10]
+        logger.info(
+            "policy_completed %s done=%s inference_s=%.4f grasp_range=[%.5f,%.5f] "
+            "first_action=%s last_action=%s done_by_side=%s",
+            request_tag(),
+            done,
+            time.perf_counter() - start,
+            float(grasp.min()),
+            float(grasp.max()),
+            actions[0].astype(np.float64).round(5).tolist(),
+            actions[-1].astype(np.float64).round(5).tolist(),
+            done_by_side,
+        )
+        return torch.as_tensor(actions, device=self.policy.device).unsqueeze(0)
+
+    def _predict_side(self, prepared, side):
+        scene = prepared.scenes[side]
+        image = prepared.clean_bgrs[side]
+        # S @ (EE @ alignment) @ S = (S @ EE @ S) @ (S @ alignment @ S).
+        alignment = mirror_pose(self.T_align) if side == "left" else self.T_align
         reference = (
             scene.reference_anchor if self.policy.frame_mode == "anchor_frame" else None
         )
-        x_rgb = self.policy.prepare_image(prepared.clean_bgr)
+        x_rgb = self.policy.prepare_image(image)
         ict, mask = self.policy.build_ict(
             {"right": scene.hand_in_cam},
             {"right": scene.gripper},
@@ -277,21 +321,23 @@ class HumanEgoPolicy(PreTrainedPolicy):
             anchor_key=scene.model_anchor_key,
             reference_anchor=reference,
         )
-        h, w = prepared.clean_bgr.shape[:2]
+        h, w = image.shape[:2]
         uv = self.policy.compute_anchor_uv(
-            scene.objects[scene.model_anchor_key], prepared.K, w, h
+            scene.objects[scene.model_anchor_key], prepared.Ks[side], w, h
         )
         trace = current_trace()
+        model_dir = "model" if self.arm_mode == "single_right" else f"model/{side}"
+        output_dir = "output" if self.arm_mode == "single_right" else f"output/{side}"
         if trace:
-            trace.array("model/image_rgb_float32.npy", x_rgb)
+            trace.array(f"{model_dir}/image_rgb_float32.npy", x_rgb)
             pixels = (
                 (x_rgb[0].detach().cpu().permute(1, 2, 0).numpy() * 255)
                 .round()
                 .astype(np.uint8)
             )
-            trace.image("model/image_rgb.png", pixels, rgb=True)
+            trace.image(f"{model_dir}/image_rgb.png", pixels, rgb=True)
             trace.arrays(
-                "model/inputs.npz",
+                f"{model_dir}/inputs.npz",
                 ict=ict,
                 ict_mask=mask,
                 anchor_uv=np.array([]) if uv is None else uv,
@@ -299,9 +345,10 @@ class HumanEgoPolicy(PreTrainedPolicy):
             )
         prediction, done = self.policy.infer(x_rgb, ict, mask, uv)
         pos, rot, grasp = prediction["right"]
+        grasp = np.asarray(grasp)
         if trace:
             trace.arrays(
-                "model/prediction.npz",
+                f"{model_dir}/prediction.npz",
                 reference_position_normalized=pos,
                 reference_rotation6d=rot,
                 grasp=grasp,
@@ -309,74 +356,57 @@ class HumanEgoPolicy(PreTrainedPolicy):
             )
         poses = np.stack(
             [
-                self.policy.decode_ee_in_cam(p, r, reference, self.T_align)
+                self.policy.decode_ee_in_cam(p, r, reference, alignment)
                 for p, r in zip(pos, rot, strict=True)
             ]
         )
-        actions = np.concatenate(
-            [
-                poses[:, :3, 3],
-                poses[:, :3, :2].reshape(50, 6),
-                np.asarray(grasp).reshape(50, 1),
-            ],
-            axis=-1,
-        )
-        if trace:
-            trace.array("output/predicted_ee_actions.npy", actions)
         if (
-            actions.shape != (50, 10)
-            or not np.isfinite(actions).all()
+            poses.shape != (50, 4, 4)
+            or grasp.shape not in ((50,), (50, 1))
+            or not np.isfinite(poses).all()
+            or not np.isfinite(grasp).all()
             or not 0.0 <= done <= 1.0
         ):
             raise ValueError(
                 "ICTPolicy produced a non-finite or malformed action chunk"
             )
+        if trace:
+            trace.array(f"{output_dir}/predicted_ee_actions.npy", _pack_actions(poses, grasp))
         smoothing = self.trajectory_smoothing
         if smoothing.get("enabled", False):
             # Smooth decoded predictions before grasp assist so EMA lag does not
             # pull the assisted close pose away from the target object.
-            measured_ee = scene.hand_in_cam @ np.linalg.inv(self.T_align)
+            measured_ee = scene.hand_in_cam @ np.linalg.inv(alignment)
             poses = _smooth_ee_poses(
                 poses,
                 measured_ee,
                 alpha_pos=smoothing["alpha_pos"],
                 alpha_rot=smoothing["alpha_rot"],
             )
-            actions[:, :3] = poses[:, :3, 3]
-            actions[:, 3:9] = poses[:, :3, :2].reshape(50, 6)
             if trace:
-                trace.array("output/smoothed_ee_actions.npy", actions)
+                trace.array(f"{output_dir}/smoothed_ee_actions.npy", _pack_actions(poses, grasp))
         poses, assist = _assist_grasp_poses(
-            poses, grasp, scene, self.T_align, self.grasp_assist
+            poses, grasp, scene, alignment, grasp_assist_for_side(self.grasp_assist, side)
         )
         if assist is not None:
-            actions[:, :3] = poses[:, :3, 3]
-            actions[:, 3:9] = poses[:, :3, :2].reshape(50, 6)
             logger.info(
-                "grasp_assist_applied %s target=%s close_step=%d dist_m=%.4f correction_cam_m=%s",
+                "grasp_assist_applied %s side=%s target=%s close_step=%d dist_m=%.4f correction_cam_m=%s",
                 request_tag(),
+                side,
                 assist["target_object_key"],
                 assist["close_idx"],
                 assist["dist_m"],
                 assist["correction_cam_m"],
             )
             if trace:
-                trace.json("output/grasp_assist.json", assist)
-                trace.array("output/assisted_ee_actions.npy", actions)
-        record_done_probability(float(done))
-        logger.info(
-            "policy_completed %s done=%s inference_s=%.4f grasp_range=[%.5f,%.5f] first_action=%s last_action=%s",
-            request_tag(),
-            done,
-            time.perf_counter() - start,
-            float(actions[:, -1].min()),
-            float(actions[:, -1].max()),
-            actions[0].astype(np.float64).round(5).tolist(),
-            actions[-1].astype(np.float64).round(5).tolist(),
-        )
-        return torch.as_tensor(
-            actions, dtype=torch.float32, device=self.policy.device
-        ).unsqueeze(0)
+                trace.json(f"{output_dir}/grasp_assist.json", assist)
+                trace.array(f"{output_dir}/assisted_ee_actions.npy", _pack_actions(poses, grasp))
+        if side == "left":
+            poses = mirror_pose(poses)
+        actions = _pack_actions(poses, grasp)
+        if not np.isfinite(actions).all():
+            raise ValueError("ICTPolicy produced a non-finite post-processed action chunk")
+        return actions, float(done)
 
     def select_action(self, batch, **kwargs):
         raise NotImplementedError(

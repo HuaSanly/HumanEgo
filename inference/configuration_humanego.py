@@ -1,9 +1,11 @@
-"""Native LeRobot configuration for the right-hand serving interface."""
+"""Native LeRobot configuration for the HumanEgo serving interface."""
 
 from dataclasses import dataclass
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
+
+from .config import ARM_SIDES
 
 
 @PreTrainedConfig.register_subclass("humanego")
@@ -11,6 +13,7 @@ from lerobot.configs.types import FeatureType, PolicyFeature
 class HumanEgoConfig(PreTrainedConfig):
     chunk_size: int = 50
     n_action_steps: int = 50
+    arm_mode: str = "single_right"
 
     def __post_init__(self):
         super().__post_init__()
@@ -26,33 +29,31 @@ class HumanEgoConfig(PreTrainedConfig):
             raise ValueError(
                 "HumanEgo preserves the original float32 policy; AMP/dtype overrides are unsupported"
             )
-        if not self.input_features:
-            self.input_features = {
-                f"observation.images.head_{side}": PolicyFeature(
-                    FeatureType.VISUAL, (3, 480, 640)
-                )
-                for side in ("left", "right")
-            }
-            self.input_features["observation.state"] = PolicyFeature(
-                FeatureType.STATE, (10,)
-            )
-        if not self.output_features:
-            self.output_features = {"action": PolicyFeature(FeatureType.ACTION, (10,))}
+        inputs, outputs = self._expected_features()
+        self.input_features = self.input_features or inputs
+        self.output_features = self.output_features or outputs
         self.validate_features()
 
-    def validate_features(self):
-        expected = {
+    def _expected_features(self):
+        if self.arm_mode not in ARM_SIDES:
+            raise ValueError(f"Unsupported HumanEgo arm_mode {self.arm_mode!r}")
+        shape = (10 * len(ARM_SIDES[self.arm_mode]),)
+        inputs = {
             f"observation.images.head_{side}": PolicyFeature(
                 FeatureType.VISUAL, (3, 480, 640)
             )
             for side in ("left", "right")
         }
-        expected["observation.state"] = PolicyFeature(FeatureType.STATE, (10,))
-        if self.input_features != expected or self.output_features != {
-            "action": PolicyFeature(FeatureType.ACTION, (10,))
-        }:
+        inputs["observation.state"] = PolicyFeature(FeatureType.STATE, shape)
+        if self.arm_mode == "bimanual":
+            inputs["observation.arm_active"] = PolicyFeature(FeatureType.STATE, (2,))
+        return inputs, {"action": PolicyFeature(FeatureType.ACTION, shape)}
+
+    def validate_features(self):
+        inputs, outputs = self._expected_features()
+        if self.input_features != inputs or self.output_features != outputs:
             raise ValueError(
-                "HumanEgo features must match the stereo640/right-EE10 contract"
+                f"HumanEgo features must match the {self.arm_mode} stereo640 contract"
             )
 
     @property

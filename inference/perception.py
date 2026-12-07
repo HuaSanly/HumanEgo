@@ -9,12 +9,44 @@ import time
 import cv2
 import numpy as np
 
-from .config import InferenceConfig
+from .config import ARM_SIDES, InferenceConfig
 from .diagnostics import current_trace
 from .data_types import ObjectState, Observation, SceneState, StereoFrame
 from .stereo import StereoDepthEstimator
 
 logger = logging.getLogger(__name__)
+
+
+def mirror_pose(T: np.ndarray) -> np.ndarray:
+    """Reflect both camera and local X, preserving a proper rotation."""
+    signs = np.array([-1, 1, 1, 1], dtype=T.dtype)
+    return signs[:, None] * T * signs
+
+
+def mirror_intrinsics_exact(K: np.ndarray, width: int) -> np.ndarray:
+    flipped = K.copy()
+    flipped[0, 2] = (width - 1) - K[0, 2]
+    return flipped
+
+
+def split_mask_by_x(mask: np.ndarray, split_x: int) -> dict[str, np.ndarray]:
+    """Assign connected instances by centroid, or cut a single merged instance."""
+    binary = (mask != 0).astype(np.uint8)
+    right, left = np.zeros(binary.shape, bool), np.zeros(binary.shape, bool)
+    if binary.any():
+        n, labels, stats, centers = cv2.connectedComponentsWithStats(
+            binary, connectivity=8
+        )
+        components = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= 50]
+        if len(components) == 1:
+            component = labels == components[0]
+            right[:, split_x:] = component[:, split_x:]
+            left[:, :split_x] = component[:, :split_x]
+        else:
+            for i in components:
+                side = right if centers[i, 0] >= split_x else left
+                side |= labels == i
+    return {"right": right, "left": left}
 
 
 class Segmentation:
@@ -108,7 +140,15 @@ class Segmentation:
             device_type=torch.device(self.device).type, dtype=getattr(torch, precision)
         )
 
-    def segment(self, rgb, object_prompts, erase_prompt=None, object_boxes=None):
+    def segment(
+        self,
+        rgb,
+        object_prompts,
+        erase_prompt=None,
+        object_boxes=None,
+        *,
+        multi_instance_keys=frozenset(),
+    ):
         if not object_prompts and erase_prompt is None and not object_boxes:
             return {}
 
@@ -137,7 +177,7 @@ class Segmentation:
                         )
                     masks[key] = np.zeros(rgb.shape[:2], bool)
                     continue
-                if key != "arms":
+                if key != "arms" and key not in multi_instance_keys:
                     boxes = boxes[scores[keep].argmax()].unsqueeze(0)
                 cx, cy, w, h = boxes.unbind(-1)
                 xyxy = torch.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], -1)
@@ -374,8 +414,20 @@ class Perception:
         clock=time.monotonic,
     ):
         self.config = config
+        arm_mode = config.deployment.get("arm_mode", "single_right")
+        self.configured_sides = ARM_SIDES[arm_mode]
         self.placement_key = config.perception["anchor_key"]
         self.object_keys = tuple(sorted(config.perception["object_prompts"]))
+        splitting = arm_mode == "bimanual" or config.perception.get(
+            "split_single_arm", False
+        )
+        if not splitting:
+            self.split_keys = frozenset()
+        elif config.perception.get("shared_context", True):
+            split_key = config.perception.get("split_key")
+            self.split_keys = frozenset(self.object_keys) & {split_key}
+        else:
+            self.split_keys = frozenset(self.object_keys)
         # DatasetGen selects the first sorted object as the model anchor.
         self.model_anchor_key = self.object_keys[0]
         self.stereo = StereoDepthEstimator(config)
@@ -386,13 +438,13 @@ class Perception:
         if self.inpainter is None and config.perception.get("erase_arms", True):
             self.inpainter = Inpainter(config)
         self.clock = clock
-        self.masks = None
-        self._last_depth = None
-        self.diagnostics = {}
+        self.reset()
 
     def reset(self):
         self.masks = None
         self._last_depth = None
+        self._split_masks = {}
+        self._projected_protection = None
         self.diagnostics = {}
 
     def observe(self, observation, object_keys=None, scene=None) -> dict[str, np.ndarray]:
@@ -402,22 +454,24 @@ class Perception:
         if object_keys is None:
             object_keys = self.object_keys
         masks = {}
+        self._projected_protection = None
         if erase_arms or object_keys:
             prompts = {
                 key: self.config.perception["object_prompts"][key] for key in object_keys
             }
-            boxes = None
+            options = {}
+            multi_instance_keys = self.split_keys.intersection(prompts)
+            if multi_instance_keys:
+                options["multi_instance_keys"] = multi_instance_keys
             if erase_arms and scene is not None:
-                boxes = {
-                    key: self._object_box(obj)
-                    for key, obj in scene.objects.items()
-                    if key not in object_keys
-                }
+                options["object_boxes"] = self._protection_boxes(
+                    scene, prompts, observation.frame.left_rgb.shape[:2]
+                )
             masks = self.segmentation.segment(
                 observation.frame.left_rgb,
                 prompts,
                 self.config.perception["erase_prompt"] if erase_arms else None,
-                **({"object_boxes": boxes} if boxes is not None else {}),
+                **options,
             )
         trace = current_trace()
         if trace:
@@ -426,6 +480,12 @@ class Perception:
         depth = self.stereo.estimate(observation.frame) if object_keys else None
         self.masks = masks
         self._last_depth = depth
+        ratio = self.config.perception.get("split_x_ratio", 0.5)
+        split_x = int(observation.frame.left_rgb.shape[1] * ratio)
+        self._split_masks = {
+            key: split_mask_by_x(masks[key], split_x)
+            for key in self.split_keys.intersection(object_keys)
+        }
         if trace:
             if depth is not None:
                 trace.arrays(
@@ -440,9 +500,10 @@ class Perception:
             )
         points = {}
         for key in object_keys:
-            points[key] = self.stereo.points_from_mask(depth, masks[key])
-            if trace:
-                trace.arrays("stereo/object_points.npz", **points)
+            if key not in self._split_masks:
+                points[key] = self.stereo.points_from_mask(depth, masks[key])
+                if trace:
+                    trace.arrays("stereo/object_points.npz", **points)
         self.diagnostics = {
             "arm_erasure_enabled": erase_arms,
             "localized_objects": list(object_keys),
@@ -452,8 +513,38 @@ class Perception:
         }
         return points
 
-    def _object_box(self, obj):
+    def _protection_boxes(self, scene, prompts, shape):
+        if isinstance(scene, SceneState):
+            return {
+                key: self._object_box(obj, self.configured_sides[0])
+                for key, obj in scene.objects.items()
+                if key not in prompts
+            }
+        boxes = {}
+        projection = np.zeros(shape, np.uint8)
+        for side, side_scene in scene.items():
+            for key, obj in side_scene.objects.items():
+                box = self._object_box(obj, side)
+                if key not in prompts:
+                    projected = boxes.setdefault(key, [])
+                    if box is not None:
+                        projected.append(box)
+                if box is not None:
+                    # Keep projected protection separate from localization masks.
+                    cv2.rectangle(
+                        projection,
+                        tuple(np.floor(box[:2]).astype(int)),
+                        tuple(np.ceil(box[2:]).astype(int)),
+                        1,
+                        -1,
+                    )
+        self._projected_protection = projection.astype(bool)
+        return {key: np.asarray(projected) for key, projected in boxes.items()}
+
+    def _object_box(self, obj, side="right"):
         points = obj.kpts_local @ obj.T_in_cam[:3, :3].T + obj.T_in_cam[:3, 3]
+        if side == "left":
+            points[:, 0] *= -1
         points = points[points[:, 2] > 0]
         if len(points) < 3:
             return None
@@ -467,7 +558,7 @@ class Perception:
             else None
         )
 
-    def _locate(self, points, existing=None):
+    def _locate(self, points, existing=None, *, side="right", side_masks=None):
         from preprocess.OrientAnything import estimate_frame_pca1
 
         depth = getattr(self, "_last_depth", None)
@@ -475,6 +566,9 @@ class Perception:
         exclude_mask = None
         if depth is not None and masks:
             exclude_mask = np.logical_or.reduce(list(masks.values()), axis=0)
+            if self._projected_protection is not None:
+                exclude_mask |= self._projected_protection
+        localization_masks = side_masks if side_masks is not None else (masks or {})
 
         objects = {}
         for key in self.object_keys:
@@ -487,6 +581,23 @@ class Perception:
             )
             if not is_anchor and anchor is None:
                 continue
+            center_cam, grasp_info = None, None
+            if depth is not None and key in localization_masks:
+                center_cam, grasp_info = self.stereo.estimate_volume_center(
+                    depth,
+                    localization_masks[key],
+                    pts,
+                    pts.mean(axis=0),
+                    exclude_mask=exclude_mask,
+                )
+            if side == "left":
+                pts = pts.copy()
+                pts[:, 0] *= -1
+                if center_cam is not None:
+                    center_cam = center_cam * [-1, 1, 1]
+                    if grasp_info and "offset_cam_m" in grasp_info:
+                        dx, dy, dz = grasp_info["offset_cam_m"]
+                        grasp_info = grasp_info | {"offset_cam_m": [-dx, dy, dz]}
             T, _ = estimate_frame_pca1(
                 pts,
                 is_anchor=is_anchor,
@@ -498,12 +609,9 @@ class Perception:
                 continue
             local = (pts - T[:3, 3]) @ T[:3, :3]
             pose_f32, local_f32 = T.astype(np.float32), local.astype(np.float32)
-            if depth is None or masks is None or key not in masks:
+            if center_cam is None:
                 objects[key] = ObjectState(pose_f32, local_f32)
                 continue
-            center_cam, grasp_info = self.stereo.estimate_volume_center(
-                depth, masks[key], pts, T[:3, 3], exclude_mask=exclude_mask
-            )
             center_local = ((center_cam - T[:3, 3]) @ T[:3, :3]).astype(np.float32)
             objects[key] = ObjectState(
                 pose_f32,
@@ -513,40 +621,104 @@ class Perception:
             )
         return objects
 
-    def initialize_scene(self, observation: Observation) -> SceneState:
-        objects = self._locate(self.observe(observation))
-        missing = set(self.object_keys) - objects.keys()
-        if missing:
-            raise ValueError(
-                f"Cannot initialize scene: missing valid metric objects {sorted(missing)}; {self.diagnostics}"
-            )
-        now = self.clock()
-        hand = observation.robot.T_ee_in_cam @ np.asarray(
-            self.config.extrinsics["T_EE_from_hand"]
-        )
-        scene = SceneState(
-            objects,
-            deepcopy(objects[self.model_anchor_key]),
-            hand,
-            observation.robot.gripper,
-            last_seen={key: now for key in objects},
-            model_anchor_key=self.model_anchor_key,
-        )
-        self._associate(scene, now)
-        logger.info("Scene initialized: fixed reference copied; %s", self.diagnostics)
-        return scene
+    def _locate_side(self, side, keys, points, existing=None):
+        side_points = {key: points[key] for key in keys if key in points}
+        side_masks = {}
+        for key in keys:
+            if key in self._split_masks:
+                mask = self._split_masks[key][side]
+                side_masks[key] = mask
+                side_points[key] = self.stereo.points_from_mask(self._last_depth, mask)
+            elif self.masks is not None and key in self.masks:
+                side_masks[key] = self.masks[key]
+        if side == "right" and not self.split_keys:
+            return self._locate(side_points, existing)
+        self.diagnostics.setdefault("valid_points_by_side", {})[side] = {
+            key: len(pts) for key, pts in side_points.items()
+        }
+        trace = current_trace()
+        if trace and side_points:
+            trace.arrays(f"stereo/object_points_{side}.npz", **side_points)
+        return self._locate(side_points, existing, side=side, side_masks=side_masks)
 
-    def update_scene(self, observation: Observation, scene: SceneState) -> SceneState:
-        # Commit a complete update only after all necessary object states are valid.
-        scene = deepcopy(scene)
+    def _hand_in_cam(self, robot, side):
+        hand = robot.T_ee_in_cam @ np.asarray(self.config.extrinsics["T_EE_from_hand"])
+        return mirror_pose(hand) if side == "left" else hand
+
+    def initialize_scene(
+        self, observation: Observation
+    ) -> SceneState | dict[str, SceneState]:
+        points = self.observe(observation)
         now = self.clock()
-        scene.hand_in_cam = observation.robot.T_ee_in_cam @ np.asarray(
-            self.config.extrinsics["T_EE_from_hand"]
+        scenes = {}
+        for side in self.configured_sides:
+            robot = observation.robots[side]
+            objects = self._locate_side(side, self.object_keys, points)
+            missing = set(self.object_keys) - objects.keys()
+            if missing:
+                raise ValueError(
+                    f"Cannot initialize {side} scene: missing valid metric objects "
+                    f"{sorted(missing)}; {self.diagnostics}"
+                )
+            scene = SceneState(
+                objects,
+                deepcopy(objects[self.model_anchor_key]),
+                self._hand_in_cam(robot, side),
+                robot.gripper,
+                last_seen=dict.fromkeys(objects, now),
+                model_anchor_key=self.model_anchor_key,
+            )
+            if observation.arm_active[side]:
+                self._associate(scene, now)
+            scenes[side] = scene
+        logger.info(
+            "Scenes initialized sides=%s diagnostics=%s",
+            self.configured_sides,
+            self.diagnostics,
         )
-        scene.gripper = observation.robot.gripper
+        return scenes if len(scenes) == 2 else scenes[self.configured_sides[0]]
+
+    def update_scene(
+        self, observation: Observation, scene: SceneState | dict[str, SceneState]
+    ) -> SceneState | dict[str, SceneState]:
+        single = isinstance(scene, SceneState)
+        scenes = {self.configured_sides[0]: scene} if single else scene
+        updated = dict(scenes)
+        now = self.clock()
         events = (
             self.config.perception.get("object_update_mode", "continuous") == "events"
         )
+        requested = {}
+        for side in self.configured_sides:
+            if not observation.arm_active[side]:
+                continue
+            # Commit state only after every active side passes localization checks.
+            side_scene = deepcopy(scenes[side])
+            self._propagate_hand(side_scene, observation.robots[side], side, now)
+            updated[side] = side_scene
+            keys = side_scene.relocalization_started if events else self.object_keys
+            requested[side] = tuple(key for key in keys if key != side_scene.latched_object)
+
+        if not requested:
+            self.reset()
+            return scene
+
+        object_keys = tuple(sorted({key for keys in requested.values() for key in keys}))
+        if len(self.configured_sides) == 2:
+            points = self.observe(observation, object_keys, updated)
+        elif events:
+            points = self.observe(observation, object_keys, updated[self.configured_sides[0]])
+        else:
+            points = self.observe(observation)
+        for side, keys in requested.items():
+            side_scene = updated[side]
+            visible = self._locate_side(side, keys, points, side_scene.objects)
+            self._update_objects(side, side_scene, visible, now, events)
+        return updated[self.configured_sides[0]] if single else updated
+
+    def _propagate_hand(self, scene, robot, side, now):
+        scene.hand_in_cam = self._hand_in_cam(robot, side)
+        scene.gripper = robot.gripper
         held = scene.latched_object
         if held:
             scene.objects[held].T_in_cam = scene.hand_in_cam @ scene.T_object_in_hand
@@ -554,16 +726,8 @@ class Perception:
             if scene.gripper <= 0.5:
                 scene.latched_object, scene.T_object_in_hand = None, None
                 scene.relocalization_started[held] = now
-        if events:
-            points = self.observe(
-                observation, tuple(scene.relocalization_started), scene
-            )
-        else:
-            points = self.observe(observation)
-        if scene.latched_object is not None:
-            # Other objects use the held object's propagated position for orientation.
-            points.pop(scene.latched_object, None)
-        visible = self._locate(points, scene.objects)
+
+    def _update_objects(self, side, scene, visible, now, events):
         for key, obj in visible.items():
             if key != scene.latched_object:
                 scene.objects[key] = obj
@@ -574,8 +738,7 @@ class Perception:
         deadlines = scene.relocalization_started if events else scene.last_seen
         for key, last_valid in deadlines.items():
             if key != scene.latched_object and now - last_valid > ttl:
-                raise ValueError(f"{key}: visual localization expired after {ttl}s")
-        return scene
+                raise ValueError(f"{side} {key}: visual localization expired after {ttl}s")
 
     def _associate(self, scene, now, require_fresh=True):
         if scene.latched_object is not None or scene.gripper <= 0.5:
@@ -613,7 +776,12 @@ class Perception:
 
         if self.inpainter is None:
             self.inpainter = Inpainter(self.config)
-        protected = np.logical_or.reduce([self.masks[key] for key in self.object_keys])
+        protected = np.zeros(frame.left_rgb.shape[:2], bool)
+        for key in self.object_keys:
+            if key in self.masks:
+                protected |= self.masks[key]
+        if self._projected_protection is not None:
+            protected |= self._projected_protection
         mask = self.masks["arms"] & ~protected
         if trace:
             trace.image("masks/protected_objects.png", protected.astype(np.uint8) * 255)

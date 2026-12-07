@@ -13,6 +13,13 @@ import numpy as np
 import yaml
 
 
+ARM_SIDES = {
+    "single_right": ("right",),
+    "single_left": ("left",),
+    "bimanual": ("right", "left"),
+}
+
+
 @dataclass(frozen=True)
 class InferenceConfig:
     """Resolved paths plus the parameter groups owned by each subsystem."""
@@ -49,7 +56,8 @@ def _read_task(path: Path, name: str) -> dict[str, Any]:
     task = _read_yaml(path)
     required = {"ckpt", "anchor_key", "object_prompts"}
     optional = {
-        "name", "description", "object_colors", "grasp_assist", "noise_seed", "noise_path"
+        "name", "description", "object_colors", "grasp_assist", "noise_seed",
+        "noise_path", "split_key", "shared_context", "split_x_ratio",
     }
     missing = required - task.keys()
     if missing:
@@ -75,6 +83,38 @@ def _is_finite_number(value: Any) -> bool:
 
 def _grasp_assist_settings(settings: Any, prompts: dict[str, str]) -> dict[str, Any]:
     section = "deployment.grasp_assist"
+    if not isinstance(settings, dict):
+        raise ValueError(f"{section} must be a mapping")
+    arms = settings.get("arms", {})
+    if not isinstance(arms, dict) or arms.keys() - {"right", "left"}:
+        raise ValueError(f"{section}.arms must be a mapping of right/left overrides")
+    base = _validate_grasp_assist(
+        {key: value for key, value in settings.items() if key != "arms"},
+        prompts,
+        section,
+    )
+    overrides = {}
+    for side in ("right", "left"):
+        values = arms.get(side, {})
+        side_section = f"{section}.arms.{side}"
+        if not isinstance(values, dict):
+            raise ValueError(f"{side_section} must be a mapping")
+        validated = _validate_grasp_assist(base | values, prompts, side_section)
+        overrides[side] = {key: validated[key] for key in values}
+    return base | {"arms": overrides}
+
+
+def grasp_assist_for_side(settings: dict[str, Any], side: str) -> dict[str, Any]:
+    """Resolve overrides and express the offset in the side's policy frame."""
+    overrides = settings.get("arms", {}).get(side, {})
+    resolved = {key: value for key, value in settings.items() if key != "arms"} | overrides
+    if side == "left" and "target_offset_cam_m" in overrides:
+        dx, dy, dz = overrides["target_offset_cam_m"]
+        resolved["target_offset_cam_m"] = [-dx, dy, dz]
+    return resolved
+
+
+def _validate_grasp_assist(settings, prompts, section):
     defaults = {
         "enabled": False,
         "estimate_volume_center": True,
@@ -88,8 +128,6 @@ def _grasp_assist_settings(settings: Any, prompts: dict[str, str]) -> dict[str, 
         "hold_steps": 6,
         "release_ramp_steps": 12,
     }
-    if not isinstance(settings, dict):
-        raise ValueError(f"{section} must be a mapping")
     if settings.keys() - defaults.keys():
         raise ValueError(f"{section} has unknown settings")
     settings = defaults | settings
@@ -133,7 +171,9 @@ def _grasp_assist_settings(settings: Any, prompts: dict[str, str]) -> dict[str, 
     return settings
 
 
-def load_config(path: str | Path, *, task: str | None = None) -> InferenceConfig:
+def load_config(
+    path: str | Path, *, task: str | None = None, arm_mode: str | None = None
+) -> InferenceConfig:
     """Load params and an optional task, resolving paths from the defining YAML.
 
     Null calibration values are allowed for inspection. Call
@@ -150,6 +190,10 @@ def load_config(path: str | Path, *, task: str | None = None) -> InferenceConfig
     camera = dict(values["camera"])
     perception = dict(values["perception"])
     deployment = dict(values["deployment"])
+    mode = arm_mode if arm_mode is not None else deployment.get("arm_mode", "single_right")
+    if not isinstance(mode, str) or mode not in ARM_SIDES:
+        raise ValueError("deployment.arm_mode must be single_right, single_left or bimanual")
+    deployment["arm_mode"] = mode
     ckpt_source = source
     noise_path_source = source
     task_name = task if task is not None else values.get("task")
@@ -170,6 +214,9 @@ def load_config(path: str | Path, *, task: str | None = None) -> InferenceConfig
         ckpt_source = task_source
         perception["anchor_key"] = task_cfg["anchor_key"]
         perception["object_prompts"] = dict(task_cfg["object_prompts"])
+        for key in ("split_key", "shared_context", "split_x_ratio"):
+            if key in task_cfg:
+                perception[key] = task_cfg[key]
         if "noise_seed" in task_cfg:
             policy["noise_seed"] = task_cfg["noise_seed"]
         if "noise_path" in task_cfg:
@@ -189,7 +236,23 @@ def load_config(path: str | Path, *, task: str | None = None) -> InferenceConfig
             grasp_assist = deployment.get("grasp_assist", {})
             if not isinstance(grasp_assist, dict):
                 raise ValueError("deployment.grasp_assist must be a mapping")
-            deployment["grasp_assist"] = grasp_assist | task_cfg["grasp_assist"]
+            merged = grasp_assist | task_cfg["grasp_assist"]
+            base_arms = grasp_assist.get("arms")
+            task_arms = task_cfg["grasp_assist"].get("arms")
+            if isinstance(base_arms, dict) and isinstance(task_arms, dict):
+                merged["arms"] = {
+                    side: (
+                        (base_arms.get(side) if isinstance(base_arms.get(side), dict) else {})
+                        | (task_arms.get(side) if isinstance(task_arms.get(side), dict) else {})
+                    )
+                    for side in ("right", "left")
+                    if side in base_arms or side in task_arms
+                } | {
+                    key: value
+                    for key, value in task_arms.items()
+                    if key not in ("right", "left")
+                }
+            deployment["grasp_assist"] = merged
 
     policy["ckpt"] = str(_resolve_path(policy.get("ckpt"), ckpt_source))
     policy.setdefault("noise_seed", 0)
@@ -246,6 +309,18 @@ def load_config(path: str | Path, *, task: str | None = None) -> InferenceConfig
     anchor_key = perception.setdefault("anchor_key", "obj1")
     if not isinstance(anchor_key, str) or anchor_key not in prompts:
         raise ValueError("perception.anchor_key must name an entry in object_prompts")
+    split_key = perception.setdefault("split_key", None)
+    if split_key is not None and (not isinstance(split_key, str) or split_key not in prompts):
+        raise ValueError("perception.split_key must be null or name an object prompt")
+    if mode == "bimanual" and split_key is None:
+        raise ValueError("perception.split_key must name an object prompt in bimanual mode")
+    for key, default in (("shared_context", True), ("split_single_arm", False)):
+        if type(perception.setdefault(key, default)) is not bool:
+            raise ValueError(f"perception.{key} must be a boolean")
+    ratio = perception.setdefault("split_x_ratio", 0.5)
+    if not _is_finite_number(ratio) or not 0 < ratio < 1:
+        raise ValueError("perception.split_x_ratio must be a number in (0, 1)")
+    perception["split_x_ratio"] = float(ratio)
     if perception.get("object_update_mode", "continuous") not in (
         "continuous",
         "events",
@@ -410,9 +485,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config_path", required=True, type=Path)
     parser.add_argument("--task", type=str, default=None)
+    parser.add_argument("--arm_mode", choices=tuple(ARM_SIDES))
     parser.add_argument("--validate-runtime", action="store_true")
     args = parser.parse_args()
-    config = load_config(args.config_path, task=args.task)
+    config = load_config(args.config_path, task=args.task, arm_mode=args.arm_mode)
     if args.validate_runtime:
         validate_runtime_config(config)
     print(f"Configuration loaded: {config.source}")

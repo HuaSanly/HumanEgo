@@ -23,19 +23,41 @@ from lerobot.remote_inference import (
 from lerobot.transport import ZenohConfig
 from lerobot.utils import init_logging
 
-from .config import InferenceConfig, load_config, policy_files, validate_runtime_config
+from .config import (
+    ARM_SIDES,
+    InferenceConfig,
+    grasp_assist_for_side,
+    load_config,
+    policy_files,
+    validate_runtime_config,
+)
 from .configuration_humanego import HumanEgoConfig
 from .modeling_humanego import HumanEgoPolicy
 from .processor_humanego import make_humanego_pre_post_processors
 from .runtime_logging import LoggedSessionWorker, LoggedZenohTransport
 
 logger = logging.getLogger(__name__)
-SEMANTICS = "humanego.right-ee.left-rectified-optical.m.row-major-rotation6d.continuous-grasp.v1"
+SEMANTICS_BY_ARM_MODE = {
+    mode: f"humanego.{side}-ee.left-rectified-optical.m.row-major-rotation6d.continuous-grasp.v1"
+    for mode, side in (
+        ("single_right", "right"), ("single_left", "left"), ("bimanual", "bimanual")
+    )
+}
+SEMANTICS = SEMANTICS_BY_ARM_MODE["single_right"]
 COMPONENTS = ("x", "y", "z", "R00", "R01", "R10", "R11", "R20", "R21", "grasp")
 
 
 def server_config(config: InferenceConfig) -> ServerConfig:
     settings = config.deployment
+    arm_mode = settings.get("arm_mode", "single_right")
+    sides = ARM_SIDES[arm_mode]
+    bimanual = arm_mode == "bimanual"
+    shape = (10 * len(sides),)
+    names = (
+        tuple(f"{side}_{name}" for side in sides for name in COMPONENTS)
+        if bimanual else COMPONENTS
+    )
+    ee = "right then left EE" if bimanual else f"{sides[0]} EE"
     features = [
         FeatureSpec(
             name=f"observation.images.head_{side}",
@@ -49,12 +71,25 @@ def server_config(config: InferenceConfig) -> ServerConfig:
     features.append(
         FeatureSpec(
             name="observation.state",
-            shape=(10,),
+            shape=shape,
             dtype="float32",
-            names=COMPONENTS,
-            semantics="measured right EE; left rectified optical; metres; R[:, :2].reshape(-1); gripper 0=open 1=closed",
+            names=names,
+            semantics=(
+                f"measured {ee}; left rectified optical; metres; "
+                "R[:, :2].reshape(-1); gripper 0=open 1=closed"
+            ),
         )
     )
+    if bimanual:
+        features.append(
+            FeatureSpec(
+                name="observation.arm_active",
+                shape=(2,),
+                dtype="float32",
+                names=sides,
+                semantics="right, left; 0=inactive 1=active",
+            )
+        )
     return ServerConfig(
         deployment=settings["name"],
         model=ModelConfig(
@@ -69,18 +104,56 @@ def server_config(config: InferenceConfig) -> ServerConfig:
             warmup_calls=settings.get("warmup_calls", 2),
         ),
         zenoh=ZenohConfig(listen_endpoints=[settings["listen_endpoint"]]),
-        semantics=SEMANTICS,
+        semantics=SEMANTICS_BY_ARM_MODE[arm_mode],
         robot_type="humanego_brx",
         features=features,
         action_feature=FeatureSpec(
             name="action",
-            shape=(10,),
+            shape=shape,
             dtype="float32",
-            names=COMPONENTS,
-            semantics="absolute right EE target; left rectified optical; metres; R[:, :2].reshape(-1); raw policy sigmoid grasp",
+            names=names,
+            semantics=(
+                f"absolute {ee} target; left rectified optical; metres; "
+                "R[:, :2].reshape(-1); raw policy sigmoid grasp"
+            ),
         ),
         log_level=settings.get("log_level", "INFO"),
     )
+
+
+def _artifact_identity(config, cfg, hashes, noise_hash, ode_options) -> str:
+    arm_mode = config.deployment.get("arm_mode", "single_right")
+    fingerprint = {
+        "files": hashes,
+        "fixed_noise_sha256": noise_hash,
+        "intrinsics": config.intrinsics,
+        "extrinsics": config.extrinsics,
+        # Includes the split key, ratio, shared context and single-arm splitting.
+        "perception": config.perception,
+        "num_inference_steps": config.policy["num_inference_steps"],
+        **ode_options,
+        "mode": config.deployment["mode"],
+        "arm_mode": arm_mode,
+        "action_fps": cfg.execution.action_fps,
+        "robot_type": cfg.robot_type,
+        "semantics": cfg.semantics,
+        "features": [asdict(feature) for feature in cfg.features],
+        "action_feature": asdict(cfg.action_feature),
+    }
+    if config.task is not None:
+        fingerprint["task"] = config.task
+    smoothing = config.deployment.get("trajectory_smoothing", {})
+    if smoothing.get("enabled", False):
+        fingerprint["trajectory_smoothing"] = smoothing
+    grasp_assist = config.deployment.get("grasp_assist", {})
+    if any(
+        grasp_assist_for_side(grasp_assist, side).get("enabled", False)
+        for side in ARM_SIDES[arm_mode]
+    ):
+        fingerprint["grasp_assist"] = grasp_assist
+    return "sha256:" + hashlib.sha256(
+        json.dumps(fingerprint, sort_keys=True, allow_nan=False).encode("utf-8")
+    ).hexdigest()
 
 
 def load_runner(
@@ -94,7 +167,11 @@ def load_runner(
         with path.open("rb") as stream:
             hashes[role] = hashlib.file_digest(stream, "sha256").hexdigest()
 
-    native = HumanEgoConfig(device=cfg.model.device, push_to_hub=False)
+    native = HumanEgoConfig(
+        device=cfg.model.device,
+        push_to_hub=False,
+        arm_mode=config.deployment.get("arm_mode", "single_right"),
+    )
     if native.device != cfg.model.device:
         raise ValueError(f"Configured policy device is unavailable: {cfg.model.device}")
     policy = HumanEgoPolicy(native, config)
@@ -111,32 +188,7 @@ def load_runner(
         "ode_cache": policy.policy.ode_cache,
         "cuda_graph": policy.policy.cuda_graph,
     }
-    fingerprint = {
-        "files": hashes,
-        "fixed_noise_sha256": noise_hash,
-        "intrinsics": config.intrinsics,
-        "extrinsics": config.extrinsics,
-        "perception": config.perception,
-        "num_inference_steps": config.policy["num_inference_steps"],
-        **ode_options,
-        "mode": config.deployment["mode"],
-        "action_fps": cfg.execution.action_fps,
-        "robot_type": cfg.robot_type,
-        "semantics": cfg.semantics,
-        "features": [asdict(feature) for feature in cfg.features],
-        "action_feature": asdict(cfg.action_feature),
-    }
-    if config.task is not None:
-        fingerprint["task"] = config.task
-    smoothing = config.deployment.get("trajectory_smoothing", {})
-    if smoothing.get("enabled", False):
-        fingerprint["trajectory_smoothing"] = smoothing
-    grasp_assist = config.deployment.get("grasp_assist", {})
-    if grasp_assist.get("enabled", False):
-        fingerprint["grasp_assist"] = grasp_assist
-    identity = "sha256:" + hashlib.sha256(
-        json.dumps(fingerprint, sort_keys=True, allow_nan=False).encode("utf-8")
-    ).hexdigest()
+    identity = _artifact_identity(config, cfg, hashes, noise_hash, ode_options)
     if run_dir is not None:
         snapshot = asdict(config)
         snapshot["policy"].update(ode_options)
@@ -260,9 +312,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config_path", type=Path, required=True)
     parser.add_argument("--task", type=str, default=None)
+    parser.add_argument("--arm_mode", choices=tuple(ARM_SIDES))
     args = parser.parse_args()
     try:
-        serve(load_config(args.config_path, task=args.task))
+        serve(load_config(args.config_path, task=args.task, arm_mode=args.arm_mode))
     except KeyboardInterrupt:
         print("收到 Ctrl+C，推理程序已退出", file=sys.stderr)
 

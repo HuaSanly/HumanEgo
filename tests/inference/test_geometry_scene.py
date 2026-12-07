@@ -602,13 +602,15 @@ def test_disabled_arm_erasure_keeps_event_localization_and_rendering():
     assert scene.objects["obj2"].T_in_cam[0, 3] == pytest.approx(0.25)
 
 
-def test_startup_probe_without_arm_erasure_only_warms_object_segmentation():
+@pytest.mark.parametrize("arm_mode", ["single_right", "single_left", "bimanual"])
+def test_startup_probe_without_arm_erasure_only_warms_object_segmentation(arm_mode):
     from types import SimpleNamespace
     from unittest.mock import Mock
     import torch
     from lerobot_policy_humanego.processor_humanego import HumanEgoPerceptionStep
 
     cfg = config()
+    cfg.deployment["arm_mode"] = arm_mode
     cfg.perception["erase_arms"] = False
     del cfg.perception["erase_prompt"]
     # The probe must not even read an inpainter attribute when disabled.
@@ -617,8 +619,12 @@ def test_startup_probe_without_arm_erasure_only_warms_object_segmentation():
     step.processor = SimpleNamespace(
         config=cfg, perception=SimpleNamespace(segmentation=segmentation)
     )
+    state_size = 20 if arm_mode == "bimanual" else 10
+    batch = {"observation.state": torch.zeros((1, state_size))}
+    if arm_mode == "bimanual":
+        batch["observation.arm_active"] = torch.zeros((1, 2))
     transition = {
-        "observation": {"observation.state": torch.zeros((1, 10))},
+        "observation": batch,
         "complementary_data": {"task": ["warmup"]},
     }
 

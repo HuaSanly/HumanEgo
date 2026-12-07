@@ -20,8 +20,8 @@ def request_tag() -> str:
     return _request.get()
 
 
-def record_done_probability(value: float) -> None:
-    _done_probability.set(value)
+def record_done_probability(value: float, by_side: dict[str, float] | None = None) -> None:
+    _done_probability.set((value, by_side))
 
 
 def message_tag(message) -> str:
@@ -67,7 +67,10 @@ class LoggedSessionWorker(SessionWorker):
                 response = super()._execute(message)
                 done_probability = _done_probability.get()
                 if response.message_type is MessageType.ACTION and done_probability is not None:
-                    response.body["done_prob"] = done_probability
+                    done, by_side = done_probability
+                    response.body["done_prob"] = done
+                    if by_side is not None:
+                        response.body["done_prob_by_side"] = by_side
                 if trace:
                     if response.message_type is MessageType.ACTION:
                         trace.array(

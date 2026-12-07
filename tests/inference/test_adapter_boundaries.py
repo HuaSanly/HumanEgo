@@ -18,7 +18,7 @@ from lerobot_policy_humanego.data_types import (
     StereoFrame,
 )
 from lerobot_policy_humanego import modeling_humanego
-from lerobot_policy_humanego.config import load_config
+from lerobot_policy_humanego.config import grasp_assist_for_side, load_config
 from lerobot_policy_humanego.configuration_humanego import HumanEgoConfig
 from lerobot_policy_humanego.modeling_humanego import HumanEgoPolicy, _assist_grasp_poses
 from lerobot_policy_humanego.policy import ICTPolicy
@@ -41,6 +41,7 @@ def adapter_input(frame_mode="anchor_frame"):
     grasp = np.full((50, 1), 0.64321, np.float32)
     original.infer.return_value = ({"right": (pos, rot, grasp)}, 0.2)
     adapter.policy = original
+    adapter.arm_mode = "single_right"
     adapter.T_align = np.eye(4)
     adapter.grasp_assist = {}
     adapter.trajectory_smoothing = {}
@@ -211,7 +212,7 @@ def test_smoothing_starts_from_each_measured_ee_pose(monkeypatch):
     cos, sin = np.cos(np.pi / 4), np.sin(np.pi / 4)
     np.testing.assert_allclose(actions[0, 3:9], [cos, -sin, sin, cos, 0, 0])
     np.testing.assert_array_equal(actions[:, -1], grasp[:, 0])
-    record_done.assert_called_once_with(0.2)
+    record_done.assert_called_once_with(0.2, None)
 
     prepared.scene.hand_in_cam[0, 3] = 0.3
     actions = adapter.predict_action_chunk(prepared).numpy()[0]
@@ -260,6 +261,30 @@ def test_grasp_assist_config_defaults_and_normalization(grasp_assist_params):
     for key in ("trigger_distance_m", "position_gain", "max_correction_m"):
         assert type(settings[key]) is float
     assert all(type(value) is float for value in settings["target_offset_cam_m"])
+
+
+def test_grasp_assist_arm_overrides_are_validated_and_resolved(grasp_assist_params):
+    path, params = grasp_assist_params
+    settings = params["deployment"]["grasp_assist"]
+    settings["target_offset_cam_m"] = [0.02, 0, 0]
+    settings["arms"] = {
+        "right": {"enabled": True},
+        "left": {"target_offset_cam_m": [0.04, 0.01, 0], "position_gain": 1},
+    }
+    path.write_text(yaml.safe_dump(params), encoding="utf-8")
+    configured = load_config(path, arm_mode="bimanual").deployment["grasp_assist"]
+    right = grasp_assist_for_side(configured, "right")
+    left = grasp_assist_for_side(configured, "left")
+    assert right["enabled"] is True and left["enabled"] is False
+    assert right["target_offset_cam_m"] == [0.02, 0.0, 0.0]
+    assert left["target_offset_cam_m"] == [-0.04, 0.01, 0.0]
+    assert left["position_gain"] == 1.0
+    assert configured["arms"]["left"]["target_offset_cam_m"] == [0.04, 0.01, 0.0]
+
+    settings["arms"]["left"]["position_gain"] = 2
+    path.write_text(yaml.safe_dump(params), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"grasp_assist\.arms\.left\.position_gain"):
+        load_config(path, arm_mode="bimanual")
 
 
 @pytest.mark.parametrize(
@@ -540,4 +565,4 @@ def test_adapter_traces_grasp_assist_after_smoothing(grasp_assist_settings, monk
     assert meta["target_object_key"] == "bread"
     assert meta["close_idx"] == 1
     assert meta["dist_m"] == pytest.approx(0.07, abs=1e-6)
-    record_done.assert_called_once_with(0.2)
+    record_done.assert_called_once_with(0.2, None)

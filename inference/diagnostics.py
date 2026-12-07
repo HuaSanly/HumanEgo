@@ -100,6 +100,8 @@ def record_request(root, message):
             rgb=True,
         )
     trace.array("input/state.npy", features["observation.state"])
+    if "observation.arm_active" in features:
+        trace.array("input/arm_active.npy", features["observation.arm_active"])
     token = _active.set(trace)
     logger.info("diagnostic_request path=%s", trace.path)
     try:

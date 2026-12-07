@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 
 from .data_types import SceneState
+from .perception import mirror_intrinsics_exact
 
 TRAINING_RENDERING = dict(
     canvas_hw=[1232, 1624],
@@ -129,3 +130,15 @@ def render_scene(
         if diagnostics is not None:
             diagnostics[key] = object_stats
     return image
+
+
+def render_side_scene(
+    background_bgr, scene, K, settings=None, *, is_flip=False, diagnostics=None
+):
+    """Render a policy-frame scene and return its training-canvas intrinsics."""
+    if is_flip:
+        K = mirror_intrinsics_exact(K, background_bgr.shape[1])
+        background_bgr = cv2.flip(background_bgr, 1)
+    opts = TRAINING_RENDERING if settings is None else settings
+    image = render_scene(background_bgr, scene, K, opts, diagnostics=diagnostics)
+    return image, canvas_intrinsics(K, canvas_hw=opts["canvas_hw"])

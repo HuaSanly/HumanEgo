@@ -1,5 +1,8 @@
 ckpt: ../../../runs/serve_bread/humanego_off/latest.pt
 anchor_key: obj2
+split_key: obj1
+shared_context: true
+split_x_ratio: 0.5
 object_prompts:
   obj1: piece of bread .
   obj2: a blue plate .

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import logging
+from pathlib import Path
 import time
 
 import numpy as np
@@ -9,11 +10,17 @@ import numpy as np
 from lerobot.processor import DeviceProcessorStep, ProcessorStep
 from lerobot.processor.factory import make_policy_processor_pipelines
 
-from .config import InferenceConfig
-from .data_types import Observation, PreparedObservation, RobotState, StereoFrame
+from .config import ARM_SIDES, InferenceConfig
+from .data_types import (
+    Observation,
+    PreparedObservation,
+    RobotState,
+    SceneState,
+    StereoFrame,
+)
 from .diagnostics import RequestTrace, current_trace
-from .perception import Perception
-from .rendering import canvas_intrinsics, render_scene
+from .perception import Perception, mirror_pose
+from .rendering import render_side_scene
 from .runtime_logging import request_tag
 
 logger = logging.getLogger(__name__)
@@ -26,32 +33,49 @@ def validate_observation(observation: Observation) -> None:
     ):
         if image.shape != (480, 640, 3) or image.dtype != np.uint8:
             raise ValueError(f"{name} image must be RGB uint8 with shape (480, 640, 3)")
-    T = observation.robot.T_ee_in_cam
-    if T.shape != (4, 4) or not np.isfinite(T).all():
-        raise ValueError("Right EE pose must be finite (4,4)")
+    sides = observation.robots.keys()
     if (
-        not np.allclose(T[3], [0, 0, 0, 1])
-        or not np.allclose(T[:3, :3].T @ T[:3, :3], np.eye(3), atol=1e-4)
-        or not np.isclose(np.linalg.det(T[:3, :3]), 1, atol=1e-4)
+        not sides or sides - {"right", "left"} or sides != observation.arm_active.keys()
+        or any(type(active) is not bool for active in observation.arm_active.values())
     ):
-        raise ValueError("Right EE pose must be SE(3)")
-    if (
-        not np.isfinite(observation.robot.gripper)
-        or not 0 <= observation.robot.gripper <= 1
-    ):
-        raise ValueError("Measured gripper must be in [0,1], 0 open and 1 closed")
+        raise ValueError("Each measured arm must have a boolean arm_active status")
+    for side, robot in observation.robots.items():
+        T = robot.T_ee_in_cam
+        if T.shape != (4, 4) or not np.isfinite(T).all():
+            raise ValueError(f"{side} EE pose must be finite (4,4)")
+        if (
+            not np.allclose(T[3], [0, 0, 0, 1])
+            or not np.allclose(T[:3, :3].T @ T[:3, :3], np.eye(3), atol=1e-4)
+            or not np.isclose(np.linalg.det(T[:3, :3]), 1, atol=1e-4)
+        ):
+            raise ValueError(f"{side} EE pose must be SE(3)")
+        if not np.isfinite(robot.gripper) or not 0 <= robot.gripper <= 1:
+            raise ValueError(f"{side} measured gripper must be in [0,1], 0 open and 1 closed")
 
 
-def observation_from_batch(batch):
+def observation_from_batch(batch, arm_mode="single_right"):
     """Recover lossless RGB from the official runner's canonical float32 CHW batch."""
+    sides = ARM_SIDES[arm_mode]
+    size = 10 * len(sides)
     state = batch["observation.state"].detach().cpu().numpy()
-    if state.shape != (1, 10) or not np.isfinite(state).all():
-        raise ValueError("observation.state must be finite [1,10]")
-    state = state[0]
-    columns = state[3:9].reshape(3, 2)
-    rotation = np.column_stack([columns, np.cross(columns[:, 0], columns[:, 1])])
-    T = np.eye(4, dtype=np.float32)
-    T[:3, :3], T[:3, 3] = rotation, state[:3]
+    if state.shape != (1, size) or not np.isfinite(state).all():
+        raise ValueError(f"observation.state must be finite [1,{size}]")
+    arm_active = dict.fromkeys(sides, True)
+    if arm_mode == "bimanual":
+        flags = batch.get("observation.arm_active")
+        if flags is None or tuple(flags.shape) != (1, 2) or not (
+            ((flags == 0) | (flags == 1)).all().item()
+        ):
+            raise ValueError("observation.arm_active must be [1,2] with values 0 or 1")
+        arm_active = dict(zip(sides, map(bool, flags[0].detach().cpu().tolist()), strict=True))
+
+    robots = {}
+    for side, values in zip(sides, state.reshape(-1, 10), strict=True):
+        columns = values[3:9].reshape(3, 2)
+        rotation = np.column_stack([columns, np.cross(columns[:, 0], columns[:, 1])])
+        T = np.eye(4, dtype=np.float32)
+        T[:3, :3], T[:3, 3] = rotation, values[:3]
+        robots[side] = RobotState(T, float(values[9]))
     images = []
     for side in ("left", "right"):
         image = batch[f"observation.images.head_{side}"].detach().cpu().numpy()
@@ -66,7 +90,7 @@ def observation_from_batch(batch):
         if not np.allclose(scaled, np.rint(scaled), atol=1e-4):
             raise ValueError("Canonical image must originate from uint8 RGB")
         images.append(np.rint(scaled).astype(np.uint8))
-    obs = Observation(StereoFrame(*images), RobotState(T, float(state[9])))
+    obs = Observation(StereoFrame(*images), robots=robots, arm_active=arm_active)
     validate_observation(obs)
     return obs
 
@@ -74,18 +98,29 @@ def observation_from_batch(batch):
 class HumanEgoProcessor:
     def __init__(self, config: InferenceConfig, perception: Perception):
         self.config, self.perception = config, perception
+        self.arm_mode = config.deployment.get("arm_mode", "single_right")
+        self.configured_sides = ARM_SIDES[self.arm_mode]
         self.scene = None
 
     def __call__(self, observation: Observation) -> PreparedObservation:
         validate_observation(observation)
+        if observation.robots.keys() != set(self.configured_sides):
+            raise ValueError(f"Measured arms must match arm_mode {self.arm_mode}")
         start = time.perf_counter()
+        active_sides = tuple(
+            side for side in self.configured_sides if observation.arm_active[side]
+        )
         logger.info(
-            "observation_validated %s left=%s right=%s ee_xyz_m=%s gripper=%.4f scene=%s",
+            "observation_validated %s active_sides=%s arms=%s scene=%s",
             request_tag(),
-            observation.frame.left_rgb.shape,
-            observation.frame.right_rgb.shape,
-            observation.robot.T_ee_in_cam[:3, 3].astype(np.float64).round(5).tolist(),
-            observation.robot.gripper,
+            active_sides,
+            {
+                side: {
+                    "ee_xyz_m": robot.T_ee_in_cam[:3, 3].round(5).tolist(),
+                    "gripper": robot.gripper,
+                }
+                for side, robot in observation.robots.items()
+            },
             "initialize" if self.scene is None else "update",
         )
         scene = (
@@ -93,17 +128,51 @@ class HumanEgoProcessor:
             if self.scene is None
             else self.perception.update_scene(observation, self.scene)
         )
-        clean = self.perception.erase_arms(observation.frame)
+        scenes = {self.configured_sides[0]: scene} if isinstance(scene, SceneState) else scene
         trace = current_trace()
-        if trace:
-            trace.image("clean.png", clean)
-        K = np.asarray(self.config.intrinsics["left"]["K"], np.float64)
-        settings = self.config.perception["rendering"]
-        rendering = {}
-        image = render_scene(clean, scene, K, settings, diagnostics=rendering)
-        hand_stats = rendering["hand"]
-        log = logger.warning if hand_stats["points_drawn"] == 0 else logger.info
-        log("gripper_projection %s stats=%s", request_tag(), hand_stats)
+        folder = self.config.deployment.get("diagnostic_dir")
+        stamp = time.time_ns()
+        single_right = self.arm_mode == "single_right"
+        writer = trace
+        if writer is None and folder:
+            writer = RequestTrace(folder if single_right else Path(folder) / str(stamp))
+        images, intrinsics = {}, {}
+        if active_sides:
+            clean = self.perception.erase_arms(observation.frame)
+            if trace:
+                trace.image("clean.png", clean)
+            K = np.asarray(self.config.intrinsics["left"]["K"], np.float64)
+            settings = self.config.perception["rendering"]
+            for side in active_sides:
+                side_scene = scenes[side]
+                rendering = {}
+                is_flip = side == "left"
+                image, canvas_K = render_side_scene(
+                    clean, side_scene, K, settings, is_flip=is_flip, diagnostics=rendering
+                )
+                images[side], intrinsics[side] = image, canvas_K
+                hand_stats = rendering["hand"]
+                log = logger.warning if hand_stats["points_drawn"] == 0 else logger.info
+                log("gripper_projection %s side=%s stats=%s", request_tag(), side, hand_stats)
+                if writer:
+                    hand = side_scene.hand_in_cam
+                    real_hand = mirror_pose(hand) if is_flip else hand
+                    projection = {
+                        "request": request_tag(),
+                        "T_left_rect_from_EE": observation.robots[side].T_ee_in_cam.tolist(),
+                        "T_left_rect_from_hand": real_hand.tolist(),
+                        "gripper": side_scene.gripper,
+                        "canvas_hw": list(image.shape[:2]),
+                        "K_canvas": canvas_K.tolist(),
+                        "rendering": rendering,
+                    }
+                    if is_flip:
+                        projection["T_virtual_optical_from_hand"] = hand.tolist()
+                    prefix = f"render_{side}"
+                    if single_right:
+                        prefix = "render" if trace else str(stamp)
+                    writer.image(f"{prefix}_model_canvas.png", image)
+                    writer.json(f"{prefix}_model_canvas.json", projection)
         self.scene = scene
         self.perception.diagnostics["processor_s"] = time.perf_counter() - start
         logger.info(
@@ -111,67 +180,51 @@ class HumanEgoProcessor:
             request_tag(),
             self.perception.diagnostics,
         )
-        folder = self.config.deployment.get("diagnostic_dir")
-        if folder:
-            projection = {
-                "request": request_tag(),
-                "T_left_rect_from_EE": observation.robot.T_ee_in_cam.tolist(),
-                "T_left_rect_from_hand": scene.hand_in_cam.tolist(),
-                "gripper": scene.gripper,
-                "canvas_hw": list(image.shape[:2]),
-                "K_canvas": canvas_intrinsics(
-                    K, canvas_hw=settings["canvas_hw"]
-                ).tolist(),
-                "rendering": rendering,
+        if trace or (writer and not single_right):
+            scene_data = {
+                side: _scene_diagnostic(state, self.config.perception["anchor_key"])
+                for side, state in scenes.items()
             }
-            writer = trace if trace else RequestTrace(folder)
-            stamp = "render" if trace else time.time_ns()
-            writer.image(f"{stamp}_model_canvas.png", image)
-            writer.json(f"{stamp}_model_canvas.json", projection)
-        if trace:
-            objects = {}
-            for key, obj in scene.objects.items():
-                entry = {
-                    "T_in_cam": obj.T_in_cam.tolist(),
-                    "kpts_local": obj.kpts_local.tolist(),
-                }
-                center_local = getattr(obj, "grasp_center_local", None)
-                if center_local is not None:
-                    center_cam = obj.T_in_cam[:3, :3] @ center_local + obj.T_in_cam[:3, 3]
-                    entry["grasp_center_local"] = center_local.tolist()
-                    entry["grasp_center_cam"] = center_cam.tolist()
-                center_info = getattr(obj, "grasp_center_info", None)
-                if center_info is not None:
-                    entry["grasp_center_info"] = center_info
-                objects[key] = entry
-            trace.json(
-                "scene.json",
-                {
-                    "hand_in_cam": scene.hand_in_cam.tolist(),
-                    "placement_key": self.config.perception["anchor_key"],
-                    "model_anchor_key": scene.model_anchor_key,
-                    "reference_anchor": scene.reference_anchor.T_in_cam.tolist(),
-                    "latched_object": scene.latched_object,
-                    "T_object_in_hand": None
-                    if scene.T_object_in_hand is None
-                    else scene.T_object_in_hand.tolist(),
-                    "gripper": scene.gripper,
-                    "last_seen": scene.last_seen,
-                    "relocalization_started": scene.relocalization_started,
-                    "objects": objects,
-                    "diagnostics": self.perception.diagnostics,
-                },
-            )
+            payload = scene_data["right"] if single_right else {
+                "active_sides": active_sides, "sides": scene_data
+            }
+            writer.json("scene.json", payload | {"diagnostics": self.perception.diagnostics})
         return PreparedObservation(
-            observation.frame,
-            scene,
-            image,
-            canvas_intrinsics(K, canvas_hw=settings["canvas_hw"]),
+            observation.frame, scenes=scenes, clean_bgrs=images, Ks=intrinsics,
+            active_sides=active_sides,
         )
 
     def reset(self):
         self.scene = None
         self.perception.reset()
+
+
+def _scene_diagnostic(scene, placement_key):
+    objects = {}
+    for key, obj in scene.objects.items():
+        entry = {"T_in_cam": obj.T_in_cam.tolist(), "kpts_local": obj.kpts_local.tolist()}
+        if obj.grasp_center_local is not None:
+            center_local = obj.grasp_center_local
+            center_cam = obj.T_in_cam[:3, :3] @ center_local + obj.T_in_cam[:3, 3]
+            entry["grasp_center_local"] = center_local.tolist()
+            entry["grasp_center_cam"] = center_cam.tolist()
+        if obj.grasp_center_info is not None:
+            entry["grasp_center_info"] = obj.grasp_center_info
+        objects[key] = entry
+    return {
+        "hand_in_cam": scene.hand_in_cam.tolist(),
+        "placement_key": placement_key,
+        "model_anchor_key": scene.model_anchor_key,
+        "reference_anchor": scene.reference_anchor.T_in_cam.tolist(),
+        "latched_object": scene.latched_object,
+        "T_object_in_hand": (
+            None if scene.T_object_in_hand is None else scene.T_object_in_hand.tolist()
+        ),
+        "gripper": scene.gripper,
+        "last_seen": scene.last_seen,
+        "relocalization_started": scene.relocalization_started,
+        "objects": objects,
+    }
 
 
 @dataclass
@@ -190,9 +243,19 @@ class HumanEgoPerceptionStep(ProcessorStep):
     def __call__(self, transition):
         batch = transition["observation"]
         task = (transition.get("complementary_data") or {}).get("task")
+        arm_mode = self.config.deployment.get("arm_mode", "single_right")
+        sides = ARM_SIDES[arm_mode]
         probe = (
             self.startup_probe_allowed
             and task == ["warmup"]
+            and tuple(batch["observation.state"].shape) == (1, 10 * len(sides))
+            and (
+                arm_mode != "bimanual"
+                or (
+                    "observation.arm_active" in batch
+                    and tuple(batch["observation.arm_active"].shape) == (1, 2)
+                )
+            )
             and all(not value.any().item() for value in batch.values())
         )
         processor = self._processor()
@@ -212,7 +275,7 @@ class HumanEgoPerceptionStep(ProcessorStep):
                 )
             transition["observation"] = {"observation.humanego.startup_probe": True}
         else:
-            observation = observation_from_batch(batch)
+            observation = observation_from_batch(batch, arm_mode)
             transition["observation"] = {
                 "observation.humanego.prepared": processor(observation)
             }

@@ -32,7 +32,7 @@ class StereoFrame:
 
 @dataclass(frozen=True)
 class RobotState:
-    """Measured right EE pose (4, 4) and gripper: 0 open, 1 closed."""
+    """Measured EE pose (4, 4) and gripper: 0 open, 1 closed."""
 
     T_ee_in_cam: np.ndarray
     gripper: float
@@ -43,7 +43,17 @@ class Observation:
     """Stereo and measured robot state from the same capture."""
 
     frame: StereoFrame
-    robot: RobotState
+    robot: RobotState | None = None
+    robots: dict[str, RobotState] = field(default_factory=dict)
+    arm_active: dict[str, bool] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if self.robot is not None and not self.robots:
+            object.__setattr__(self, "robots", {"right": self.robot})
+        if self.robot is None and len(self.robots) == 1:
+            object.__setattr__(self, "robot", next(iter(self.robots.values())))
+        if not self.arm_active:
+            object.__setattr__(self, "arm_active", dict.fromkeys(self.robots, True))
 
 
 @dataclass
@@ -70,11 +80,27 @@ class SceneState:
 class PreparedObservation:
     """Perception result consumed by the original ICTPolicy methods.
 
-    clean_bgr is uint8 on the 1624x1232 training canvas; K is the matching
-    scaled left rectified (3, 3) intrinsics. ICTPolicy.prepare_image performs the final RGB/320x240 conversion.
+    Each active side has a BGR training canvas and matching (3, 3) intrinsics.
+    The single-arm fields are aliases for the sole side.
     """
 
     frame: StereoFrame
-    scene: SceneState
-    clean_bgr: np.ndarray
-    K: np.ndarray
+    scene: SceneState | None = None
+    clean_bgr: np.ndarray | None = None
+    K: np.ndarray | None = None
+    scenes: dict[str, SceneState] = field(default_factory=dict)
+    clean_bgrs: dict[str, np.ndarray] = field(default_factory=dict)
+    Ks: dict[str, np.ndarray] = field(default_factory=dict)
+    active_sides: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if self.scene is not None and not self.scenes:
+            object.__setattr__(self, "scenes", {"right": self.scene})
+            object.__setattr__(self, "clean_bgrs", {"right": self.clean_bgr})
+            object.__setattr__(self, "Ks", {"right": self.K})
+            object.__setattr__(self, "active_sides", ("right",))
+        elif len(self.scenes) == 1:
+            side = next(iter(self.scenes))
+            object.__setattr__(self, "scene", self.scenes[side])
+            object.__setattr__(self, "clean_bgr", self.clean_bgrs.get(side))
+            object.__setattr__(self, "K", self.Ks.get(side))

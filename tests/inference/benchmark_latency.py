@@ -83,7 +83,7 @@ def main():
     perception = processor.perception
     engine = perception.segmentation
     policy = runner.policy.policy
-    from lerobot_policy_humanego import processor_humanego
+    from lerobot_policy_humanego import rendering
 
     if args.observation.is_dir():
         data = {
@@ -126,7 +126,7 @@ def main():
         (perception.stereo, "estimate", "stereo"),
         (perception.stereo, "points_from_mask", "keypoints"),
         (Inpainter, "inpaint", "lama"),
-        (processor_humanego, "render_scene", "render"),
+        (rendering, "render_scene", "render"),
         (policy, "prepare_image", "policy_image"),
         (policy, "build_ict", "ict"),
         (policy, "compute_anchor_uv", "anchor_uv"),

@@ -1,0 +1,27 @@
+backend: "foundation_stereo"
+fallback_to_sgbm: false
+min_depth_m: 0.12
+max_depth_m: 2.50
+depth_unit_mm: true
+keep_right_rgb: true
+keep_stereo_depth: true
+
+foundation_stereo:
+  variant: "vit_small"
+  repo_path: null
+  ckpt_path: null
+  valid_iters: 16
+  infer_scale: 0.5
+  mixed_precision: true
+  batch_size: 1
+  lr_consistency_check: false
+  lr_threshold_px: 1.5
+
+sgbm:
+  num_disparities: 192
+  block_size: 5
+  uniqueness_ratio: 10
+  speckle_window_size: 100
+  speckle_range: 2
+  disp12_max_diff: 1
+  lr_threshold_px: 1.0

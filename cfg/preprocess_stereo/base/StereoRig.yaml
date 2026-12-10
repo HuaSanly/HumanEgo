@@ -1,0 +1,6 @@
+enable_epipolar_check: true
+epipolar_sample_count: 8
+epipolar_warn_threshold_px: 1.5
+epipolar_min_matches: 16
+orb_features: 2000
+ransac_threshold_px: 2.0

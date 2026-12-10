@@ -1,0 +1,25 @@
+min_valid_depth_joints: 4
+depth_patch_radius_px: 3
+depth_mad_k: 2.5
+depth_edge_grad_thresh_m: 0.04
+
+enable_sequence_scale_calib: true
+scale_calib_min_frames: 15
+scale_bounds: [0.75, 1.35]
+
+weight_2d_px: 1.0
+weight_depth_m: 120.0
+weight_rot_reg: 2.0
+huber_2d_px: 8.0
+huber_depth_m: 0.025
+max_depth_residual_m: 0.06
+core_joint_weight: 2.0
+tip_joint_weight: 0.6
+allow_tip_depth_refine: true
+tip_refine_max_diff_m: 0.025
+
+enable_right_reproj_check: false
+weight_right_2d_px: 0.8
+epipolar_match_max_px: 6.0
+grasp_mode: "hybrid"
+grasp_ratio_thresh: 1.0

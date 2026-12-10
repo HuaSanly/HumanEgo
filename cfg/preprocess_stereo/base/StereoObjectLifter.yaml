@@ -1,0 +1,26 @@
+step: 2
+min_valid_depth_m: 0.12
+max_depth_m: 2.50
+kpt_patch_radius_px: 2
+kpt_min_patch_pixels: 3
+mad_outlier_k: 3.0
+mad_min_tol_m: 0.01
+
+enable_joint_ba: true
+ba_f_scale_px: 3.0
+ba_depth_weight: 80.0
+
+pose_method:
+  obj1: "pca1"
+  default: "pca1"
+pca_aniso_thresh: 0.08
+
+use_support_plane_normal: false
+use_volumetric_center: false
+support_ring_outer_px: 61
+support_ring_inner_px: 17
+support_plane_thresh_m: 0.008
+
+axes_len_m: 0.12
+point_radius_m: 0.005
+line_radius_m: 0.001

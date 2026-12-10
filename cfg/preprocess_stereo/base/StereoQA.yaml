@@ -1,0 +1,5 @@
+epipolar_warn_threshold_px: 1.5
+grasp_contact_warn_m: 0.20
+head_rotation_min_deg: 5.0
+head_rotation_top_fraction: 0.25
+head_rotation_drift_warn_m: 0.03

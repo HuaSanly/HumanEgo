@@ -1,7 +1,9 @@
 """Native serving adapter; all neural inference remains in the original ICTPolicy."""
 
 import logging
+import math
 import time
+from fractions import Fraction
 
 import numpy as np
 import torch
@@ -21,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 
 def _smoothstep(u):
+    # A chunk can run past the ramp when its remaining steps cannot fit the hold.
+    u = np.clip(u, 0.0, 1.0)
     return u * u * (3.0 - 2.0 * u)
 
 
@@ -45,12 +49,12 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
         and scene.latched_object is None
         and scene.objects
     ):
-        return poses, None
+        return poses, grasp, None
     close_steps = np.flatnonzero(
         np.asarray(grasp).reshape(-1) >= settings["grasp_threshold"]
     )
     if not close_steps.size or close_steps[0] >= len(poses):
-        return poses, None
+        return poses, grasp, None
     close_idx = int(close_steps[0])
     close_pose = poses[close_idx]
     close_pos = np.asarray(close_pose[:3, 3], dtype=np.float64)
@@ -67,7 +71,16 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
         )
     obj = scene.objects.get(target_key)
     if obj is None:
-        return poses, None
+        return poses, grasp, None
+
+    # The 6D decoder can produce a degenerate basis for a malformed prediction.
+    rotations = poses[:, :3, :3]
+    if (
+        not np.isfinite(rotations).all()
+        or not np.allclose(rotations.swapaxes(1, 2) @ rotations, np.eye(3), atol=1e-4)
+        or not np.allclose(np.linalg.det(rotations), 1.0, atol=1e-4)
+    ):
+        return poses, grasp, None
 
     obj_center_cam, volume_center_used = _object_grasp_center_cam(
         obj, estimate_volume_center
@@ -82,60 +95,150 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
     delta = target_ee_pos - close_pos
     dist_m = float(np.linalg.norm(delta))
     if not np.isfinite(dist_m) or dist_m > settings["trigger_distance_m"]:
-        return poses, None
+        return poses, grasp, None
     correction = settings["position_gain"] * delta
     corr_norm = float(np.linalg.norm(correction))
     max_correction = settings["max_correction_m"]
     if corr_norm > max_correction:
         correction *= max_correction / corr_norm
+        corr_norm = float(np.linalg.norm(correction))
 
-    # The 6D decoder can produce a degenerate basis for a malformed prediction.
-    rotations = poses[:, :3, :3]
-    if (
-        not np.isfinite(rotations).all()
-        or not np.allclose(rotations.swapaxes(1, 2) @ rotations, np.eye(3), atol=1e-4)
-        or not np.allclose(np.linalg.det(rotations), 1.0, atol=1e-4)
-    ):
-        return poses, None
-
-    assisted = poses.copy()
-    ramp_start = max(0, close_idx - settings["approach_ramp_steps"])
-    if ramp_start < close_idx:
-        span = close_idx - ramp_start
-        if close_idx < settings["approach_ramp_steps"]:
-            progress = np.arange(1, span + 1) / (span + 1)
-        else:
-            progress = np.arange(span) / span
-        weights = _smoothstep(progress)
-        assisted[ramp_start:close_idx, :3, 3] += weights[:, None] * correction
-
-    hold_steps = settings["hold_steps"]
-    hold_end = min(len(poses), close_idx + max(1, hold_steps))
-    assisted[close_idx:hold_end, :3, 3] = close_pos + correction
-    if hold_steps:
-        assisted[close_idx:hold_end, :3, :3] = close_pose[:3, :3]
-
-    release_steps = settings["release_ramp_steps"]
-    release_count = min(release_steps, len(poses) - hold_end)
-    if release_count:
-        last_hold = hold_end - 1
-        release = slice(hold_end, hold_end + release_count)
-        progress = np.array(
-            [offset / (release_steps + 1) for offset in range(1, release_count + 1)]
+    min_ramp_steps = settings["approach_ramp_steps"]
+    max_step = settings.get("max_approach_step_m")
+    required_ramp_steps = min_ramp_steps
+    if max_step is not None and max_step > 0 and corr_norm > 0:
+        peak_step = 1.5 * corr_norm
+        step_count = peak_step / max_step
+        # A positive finite limit can still make the float ratio overflow.
+        speed_steps = (
+            math.ceil(step_count)
+            if math.isfinite(step_count)
+            else math.ceil(Fraction(peak_step) / Fraction(max_step))
         )
-        weights = (1.0 - _smoothstep(progress))[:, None]
-        pos_residual = assisted[last_hold, :3, 3] - poses[last_hold, :3, 3]
-        assisted[release, :3, 3] += weights * pos_residual
-        if hold_steps:
-            rot_residual = rotations[last_hold].T @ assisted[last_hold, :3, :3]
-            rotvec = Rotation.from_matrix(rot_residual).as_rotvec()
-            assisted[release, :3, :3] = rotations[release] @ Rotation.from_rotvec(
-                weights * rotvec
-            ).as_matrix()
+        required_ramp_steps = max(min_ramp_steps, speed_steps)
 
-    return assisted, {
+    horizon = len(poses)
+    hold_steps = settings["hold_steps"]
+    delay_close_for_ramp = settings.get("delay_close_for_ramp", True)
+    if horizon == 1:
+        ramp_start = 0
+        effective_close_idx = 0
+    else:
+        ramp_from_chunk_start = settings.get("ramp_from_chunk_start", True)
+        ramp_start = (
+            0 if ramp_from_chunk_start else max(0, close_idx - required_ramp_steps)
+        )
+        available_steps = close_idx - ramp_start
+        if available_steps >= required_ramp_steps or not delay_close_for_ramp:
+            effective_close_idx = close_idx
+        else:
+            min_tail = min(max(1, min(hold_steps, 4)), horizon)
+            max_close_idx = max(close_idx, horizon - min_tail)
+            desired_close_idx = ramp_start + required_ramp_steps
+            effective_close_idx = (
+                desired_close_idx if desired_close_idx <= max_close_idx else None
+            )
+    reached_target = effective_close_idx is not None
+
+    shift = (effective_close_idx - close_idx) if reached_target else 0
+    base_poses = poses
+    if not reached_target:
+        base_poses = poses.copy()
+        base_poses[close_idx + 1 :] = close_pose
+    elif shift > 0:
+        base_poses = poses.copy()
+        base_poses[close_idx + 1 : effective_close_idx + 1] = close_pose
+        tail_len = horizon - (effective_close_idx + 1)
+        if tail_len > 0:
+            base_poses[effective_close_idx + 1 :] = poses[
+                close_idx + 1 : close_idx + 1 + tail_len
+            ]
+
+    assisted = base_poses.copy()
+    base_rotations = base_poses[:, :3, :3]
+    if not reached_target:
+        ramp_len = horizon - ramp_start
+        # The reciprocal also works when the step count exceeds the float range.
+        progress = np.arange(ramp_len, dtype=np.float64) * (1 / required_ramp_steps)
+        weights = _smoothstep(progress)
+        assisted[ramp_start:, :3, 3] += weights[:, None] * correction
+        max_added_step_m = (
+            float(np.max(np.diff(weights)) * corr_norm) if ramp_len > 1 else 0.0
+        )
+    else:
+        if ramp_start < effective_close_idx:
+            span = effective_close_idx - ramp_start
+            if (
+                not delay_close_for_ramp
+                and ramp_start == 0
+                and effective_close_idx < required_ramp_steps
+            ):
+                progress = np.arange(1, span + 1, dtype=np.float64) / (span + 1)
+            else:
+                progress = np.arange(span, dtype=np.float64) / span
+            weights = _smoothstep(progress)
+            assisted[ramp_start:effective_close_idx, :3, 3] += (
+                weights[:, None] * correction
+            )
+            full_weights = np.append(weights, 1.0)
+            max_added_step_m = float(np.max(np.diff(full_weights)) * corr_norm)
+        else:
+            max_added_step_m = corr_norm
+
+        hold_end = min(horizon, effective_close_idx + max(1, hold_steps))
+        assisted[effective_close_idx:hold_end, :3, 3] = close_pos + correction
+        if hold_steps:
+            assisted[effective_close_idx:hold_end, :3, :3] = close_pose[:3, :3]
+
+        release_steps = settings["release_ramp_steps"]
+        release_count = min(release_steps, horizon - hold_end)
+        if release_count:
+            last_hold = hold_end - 1
+            release = slice(hold_end, hold_end + release_count)
+            progress = np.array(
+                [offset / (release_steps + 1) for offset in range(1, release_count + 1)]
+            )
+            weights = (1.0 - _smoothstep(progress))[:, None]
+            pos_residual = assisted[last_hold, :3, 3] - base_poses[last_hold, :3, 3]
+            assisted[release, :3, 3] += weights * pos_residual
+            if hold_steps:
+                rot_residual = base_rotations[last_hold].T @ assisted[last_hold, :3, :3]
+                rotvec = Rotation.from_matrix(rot_residual).as_rotvec()
+                assisted[release, :3, :3] = base_rotations[release] @ Rotation.from_rotvec(
+                    weights * rotvec
+                ).as_matrix()
+
+    assisted_grasp = grasp
+    grasp_delayed = not reached_target or shift > 0
+    if grasp_delayed:
+        grasp_arr = np.asarray(grasp)
+        grasp_flat = grasp_arr.reshape(-1).astype(np.float64, copy=True)
+        pre_val = float(grasp_flat[close_idx - 1]) if close_idx > 0 else 0.0
+        suppressed = max(0.0, min(pre_val, settings["grasp_threshold"] - 0.05))
+        if not reached_target:
+            grasp_flat[close_idx:] = np.minimum(grasp_flat[close_idx:], suppressed)
+        else:
+            shifted = grasp_flat.copy()
+            shifted[close_idx:effective_close_idx] = suppressed
+            shifted[effective_close_idx:] = grasp_flat[close_idx : horizon - shift]
+            grasp_flat = shifted
+        dtype = np.float64
+        if isinstance(grasp, np.ndarray) and np.issubdtype(grasp.dtype, np.floating):
+            dtype = grasp.dtype
+        assisted_grasp = grasp_flat.reshape(grasp_arr.shape).astype(dtype, copy=False)
+
+    return assisted, assisted_grasp, {
         "target_object_key": target_key,
         "close_idx": close_idx,
+        "effective_close_idx": effective_close_idx,
+        "ramp_start": ramp_start,
+        "ramp_steps": (
+            effective_close_idx - ramp_start if reached_target else horizon - ramp_start
+        ),
+        "required_ramp_steps": required_ramp_steps,
+        "reached_target": reached_target,
+        "grasp_delayed": grasp_delayed,
+        "max_added_step_m": max_added_step_m,
         "dist_m": dist_m,
         "correction_cam_m": correction.tolist(),
         "volume_center_used": volume_center_used,
@@ -385,18 +488,28 @@ class HumanEgoPolicy(PreTrainedPolicy):
             )
             if trace:
                 trace.array(f"{output_dir}/smoothed_ee_actions.npy", _pack_actions(poses, grasp))
-        poses, assist = _assist_grasp_poses(
+        poses, grasp, assist = _assist_grasp_poses(
             poses, grasp, scene, alignment, grasp_assist_for_side(self.grasp_assist, side)
         )
         if assist is not None:
+            ramp_end = assist["effective_close_idx"]
+            if ramp_end is None:
+                ramp_end = len(poses) - 1
             logger.info(
-                "grasp_assist_applied %s side=%s target=%s close_step=%d dist_m=%.4f correction_cam_m=%s",
+                "grasp_assist_applied %s side=%s target=%s close_step=%d dist_m=%.4f "
+                "correction_cam_m=%s effective_close_step=%s ramp=%d..%s "
+                "max_added_step_m=%.4f grasp_delayed=%s",
                 request_tag(),
                 side,
                 assist["target_object_key"],
                 assist["close_idx"],
                 assist["dist_m"],
                 assist["correction_cam_m"],
+                assist["effective_close_idx"],
+                assist["ramp_start"],
+                ramp_end,
+                assist["max_added_step_m"],
+                assist["grasp_delayed"],
             )
             if trace:
                 trace.json(f"{output_dir}/grasp_assist.json", assist)

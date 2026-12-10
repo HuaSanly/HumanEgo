@@ -83,12 +83,25 @@ class ScaffoldTests(unittest.TestCase):
     def test_task_settings_merge_and_resolve_noise_from_task(self):
         with tempfile.TemporaryDirectory() as directory:
             base = self.make_complete_config(directory)
+            params = yaml.safe_load(base.source.read_text())
+            params["deployment"]["grasp_assist"]["arms"]["right"] = {
+                "ramp_from_chunk_start": False,
+            }
+            base.source.write_text(yaml.safe_dump(params))
             task = yaml.safe_load(base.task_source.read_text())
             task.update(
                 name="pick_cube",
                 description="Pick the cube.",
                 object_colors={"obj2": [1, 2, 3]},
-                grasp_assist={"enabled": True, "target_object_key": "obj2"},
+                grasp_assist={
+                    "enabled": True,
+                    "target_object_key": "obj2",
+                    "max_approach_step_m": None,
+                    "arms": {
+                        "right": {"max_approach_step_m": 0.002},
+                        "left": {"delay_close_for_ramp": False},
+                    },
+                },
                 noise_seed=42,
                 noise_path="noise.npy",
             )
@@ -105,7 +118,16 @@ class ScaffoldTests(unittest.TestCase):
             self.assertEqual(
                 config.deployment["grasp_assist"],
                 base.deployment["grasp_assist"] | {
-                    "enabled": True, "target_object_key": "obj2"
+                    "enabled": True,
+                    "target_object_key": "obj2",
+                    "max_approach_step_m": None,
+                    "arms": {
+                        "right": {
+                            "ramp_from_chunk_start": False,
+                            "max_approach_step_m": 0.002,
+                        },
+                        "left": {"delay_close_for_ramp": False},
+                    },
                 },
             )
 

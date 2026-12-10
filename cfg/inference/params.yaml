@@ -126,6 +126,9 @@ deployment:
     max_correction_m: 0.08
     target_offset_cam_m: [0.0, 0.0, 0.0]  # shared offset, symmetric across arms
     approach_ramp_steps: 12
+    max_approach_step_m: 0.003  # meters of added approach correction per step, null or 0 disables
+    ramp_from_chunk_start: true  # start ramping at the first step with zero correction
+    delay_close_for_ramp: true  # delay or suppress closure if the approach needs more steps
     hold_steps: 6
     release_ramp_steps: 12
     arms:  # explicit offsets use the real left rectified optical frame

@@ -125,16 +125,23 @@ def _validate_grasp_assist(settings, prompts, section):
         "max_correction_m": 0.08,
         "target_offset_cam_m": [0.0, 0.0, 0.0],
         "approach_ramp_steps": 12,
+        "max_approach_step_m": 0.003,
+        "ramp_from_chunk_start": True,
+        "delay_close_for_ramp": True,
         "hold_steps": 6,
         "release_ramp_steps": 12,
     }
     if settings.keys() - defaults.keys():
         raise ValueError(f"{section} has unknown settings")
     settings = defaults | settings
-    if type(settings["enabled"]) is not bool:
-        raise ValueError(f"{section}.enabled must be a boolean")
-    if type(settings["estimate_volume_center"]) is not bool:
-        raise ValueError(f"{section}.estimate_volume_center must be a boolean")
+    for name in (
+        "enabled",
+        "estimate_volume_center",
+        "ramp_from_chunk_start",
+        "delay_close_for_ramp",
+    ):
+        if type(settings[name]) is not bool:
+            raise ValueError(f"{section}.{name} must be a boolean")
     key = settings["target_object_key"]
     if key is not None and (not isinstance(key, str) or key not in prompts):
         raise ValueError(
@@ -154,6 +161,13 @@ def _validate_grasp_assist(settings, prompts, section):
         raise ValueError(f"{section}.position_gain must be in [0, 1]")
     if settings["max_correction_m"] < 0:
         raise ValueError(f"{section}.max_correction_m must be non-negative")
+    max_step = settings["max_approach_step_m"]
+    if max_step is not None:
+        if not _is_finite_number(max_step) or max_step < 0:
+            raise ValueError(
+                f"{section}.max_approach_step_m must be null or a finite non-negative number"
+            )
+        settings["max_approach_step_m"] = float(max_step)
     offset = settings["target_offset_cam_m"]
     if (
         not isinstance(offset, (list, tuple))

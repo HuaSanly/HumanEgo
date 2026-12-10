@@ -79,7 +79,15 @@ DINO、SAM2 和启用时的 LaMa 优先直接从本地路径或本地 Hugging Fa
 
 目标手中心为物体中心加 `target_offset_cam_m`，单位为米，坐标系为左目校正光学坐标系。服务用 `T_EE_from_hand` 和闭合起点姿态换算末端目标。距离超过 `trigger_distance_m`（默认 `0.15` m）时跳过；其余情况按 `position_gain`（默认 `0.8`）修正闭合起点，修正向量长度最多为 `max_correction_m`（默认 `0.08` m）。
 
-`approach_ramp_steps`、`hold_steps`、`release_ramp_steps` 默认为 `12 / 6 / 12`。修正量平滑渐入，闭合时稳定末端位置和姿态，随后将两者的残余偏差平滑衰减至原预测。保持步数设为 `0` 时，闭合阶段仅修正闭合点的位置，退出阶段仅衰减位置偏差。抓取辅助在轨迹平滑后执行（避免 EMA 滞后拉偏闭合目标），并沿用模型的夹爪概率和 `done_prob`。应用时记录 `grasp_assist_applied`，`full` 诊断还保存原始的 `output/predicted_ee_actions.npy`、开启平滑时的 `output/smoothed_ee_actions.npy`、辅助后的 `output/assisted_ee_actions.npy` 和 `output/grasp_assist.json`。
+`approach_ramp_steps`、`hold_steps`、`release_ramp_steps` 默认为 `12 / 6 / 12`。位置修正以 Smoothstep 渐入，闭合时稳定末端位置和姿态，随后平滑衰减残余偏差。保持步数设为 `0` 时，闭合阶段仅修正闭合点的位置，退出阶段仅衰减位置偏差。
+
+以下参数仅在抓取辅助开启且触发时生效。可在 `deployment.grasp_assist` 下的 `arms.right` 和 `arms.left` 中分别覆盖。
+
+- `max_approach_step_m` 默认是 `0.003` m，根据修正量计算渐入所需的最少步数。上限只用于渐入附加位移。设为 `null` 或 `0` 关闭此上限。
+- `ramp_from_chunk_start` 默认是 `true`，从动作块第 0 步以零修正开始渐入。设为 `false` 时从原闭合点按所需步数向前回推渐入起点。
+- `delay_close_for_ramp` 默认是 `true`。渐入步数不足时，顺延闭合与后续动作，在等待期间固定原闭合点的基线位姿并抑制夹爪闭合。动作块无法同时容纳渐入和预留的闭合步数时，本块只做渐入，夹爪保持在闭合阈值以下。设为 `false` 时保留原闭合时机，渐入附加位移可能超过上限。单步动作块直接应用闭合修正。
+
+抓取辅助在轨迹平滑后执行。`done_prob` 沿用模型输出，夹爪概率仅在顺延或抑制闭合时调整。应用时，`grasp_assist_applied` 日志包含实际闭合步 `effective_close_step`、渐入范围 `ramp`、渐入附加位移最大步长 `max_added_step_m` 和夹爪调整标记 `grasp_delayed`。`full` 诊断保存原始的 `output/predicted_ee_actions.npy`、开启平滑时的 `output/smoothed_ee_actions.npy`、辅助后的 `output/assisted_ee_actions.npy` 和 `output/grasp_assist.json`。JSON 增加 `effective_close_idx`（未安排闭合时为 `null`）、`ramp_start`、`ramp_steps`、`required_ramp_steps`、`reached_target`、`grasp_delayed` 和 `max_added_step_m`。
 
 ### 动作轨迹平滑
 

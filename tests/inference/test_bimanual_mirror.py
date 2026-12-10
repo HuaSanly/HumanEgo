@@ -285,6 +285,9 @@ def test_mirrored_decode_grasp_offsets_and_done_in_action_reply(monkeypatch, tmp
     adapter.grasp_assist = load_config(PARAMS).deployment["grasp_assist"] | {
         "enabled": True, "target_object_key": "bread", "position_gain": 1.0,
         "max_correction_m": 0.2, "target_offset_cam_m": [0.02, 0.0, 0.0],
+        "max_approach_step_m": None,
+        "ramp_from_chunk_start": False,
+        "delay_close_for_ramp": False,
     }
     single.scene.objects["bread"].T_in_cam[:3, 3] = [0.1, 0.02, 0.8]
     single.scene.hand_in_cam[:] = pose(0.01)
@@ -316,6 +319,7 @@ def test_mirrored_decode_grasp_offsets_and_done_in_action_reply(monkeypatch, tmp
     signs = [-1, 1, 1, 1, -1, -1, 1, -1, 1, 1]
     np.testing.assert_allclose(actions[:, 10:], actions[:, :10] * signs, atol=1e-7)
     assert actions[0, 0] == pytest.approx(0.12)
+    np.testing.assert_array_equal(actions[:, 9], grasp[:, 0])
     assert adapter.policy.compute_anchor_uv.call_args.args[1] is prepared.Ks["left"]
     path = trace_path(tmp_path, request) / "input/arm_active.npy"
     np.testing.assert_array_equal(np.load(path), [1.0, 1.0])

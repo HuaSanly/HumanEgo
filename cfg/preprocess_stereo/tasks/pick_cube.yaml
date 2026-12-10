@@ -1,6 +1,10 @@
 AriaHands:
   hand_selection: "right"
 
+AriaPhases:
+  v_stop_thresh: 0.05
+  w_stop_thresh: 0.18
+
 DINOSAM:
   dinosam_prompt:
     obj1: "a blue plastic container ."

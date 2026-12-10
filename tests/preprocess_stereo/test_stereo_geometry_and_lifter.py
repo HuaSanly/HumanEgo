@@ -212,6 +212,33 @@ def test_hand_sequence_scale_stereo_fit_right_eye_and_fov_fallback():
     assert abs(fallback["midpoint_z_m"] - diagnostics["midpoint_z_m"]) < 0.005
 
 
+def test_enforce_midpoint_forward_orientation_fixes_180_flip():
+    from preprocess.AriaHandsTypes import AriaHandData, AriaHands, AriaHandsData
+    from preprocess_stereo.StereoHaMeRHands import StereoHaMeRHandsGenerator
+
+    hands = AriaHands(mps_path="dummy")
+    # Physical arm points along +Y in world frame; build a 180-deg Z-flipped pose (-X, -Y, +Z).
+    flipped = np.diag([-1.0, -1.0, 1.0, 1.0])
+    flipped[:3, 3] = [0.1, 0.2, 0.3]
+    wrist = np.eye(4)
+    wrist[:3, 3] = [0.1, 0.1, 0.3]
+    h = AriaHandData(is_right=True, confidence=0.9)
+    h.wrist_pose_opt_world = wrist
+    h.thumb_base_opt_world = np.array([0.07, 0.18, 0.3])
+    h.index_base_opt_world = np.array([0.13, 0.18, 0.3])
+    h.midpoint_pose_opt_world = flipped.copy()
+    h.midpoint_orientation_opt_world = flipped[:3, :3].flatten()
+    h.midpoint_translation_opt_world = flipped[:3, 3].copy()
+    hands.hands.append(AriaHandsData(idx=0, ts=0, hand_r=h))
+
+    StereoHaMeRHandsGenerator.enforce_midpoint_forward_orientation(hands, dt=1.0 / 30.0)
+    fixed = hands.hands[0].hand_r.midpoint_pose_opt_world
+    assert np.linalg.det(fixed[:3, :3]) == pytest.approx(1.0)
+    assert fixed[1, 1] == pytest.approx(1.0)
+    assert fixed[0, 0] == pytest.approx(1.0)
+    assert fixed[2, 2] == pytest.approx(1.0)
+
+
 def _object_scene():
     K = np.array([[250, 0, 80], [0, 250, 60], [0, 0, 1]], dtype=float)
     mask = np.zeros((120, 160), dtype=bool)

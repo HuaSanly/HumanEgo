@@ -240,9 +240,9 @@ class StereoHaMeRHandsGenerator:
             )
             if result is None or not np.isfinite(result["joints_3d"]).all():
                 continue
-            confidence = float(det["confidence"])
-            if det.get("ego_mode"):
-                confidence = max(0.5, confidence)
+            det_conf = max(0.5, float(det["confidence"])) if det.get("ego_mode") else float(det["confidence"])
+            hamer_conf = float(result.get("confidence", 1.0))
+            confidence = float(det_conf * hamer_conf)
             # Prefer HaMeR's MANO-consistent 2D projections when finite and in-bounds so
             # 2D targets match MANO joint semantics (avoiding ViTPose occluded/COCO offsets),
             # falling back to detector landmarks where needed.
@@ -313,6 +313,54 @@ class StereoHaMeRHandsGenerator:
                     h.midpoint_pose_raw_world[:3, :3] = r_mid
                     h.midpoint_pose_raw_world[:3, 3] = midpoint_w
                     h.midpoint_orientation_raw_world = r_mid.flatten()
+
+    @staticmethod
+    def enforce_midpoint_forward_orientation(hands, dt):
+        """Prevent 180-degree Z-rotations that point gripper +Y backward toward the forearm.
+
+        MidpointFrameBuilder and AriaHandsOptimizer's EMA flip X/Y signs to keep adjacent
+        frames continuous; a noisy entry frame can therefore lock +Y backward for the entire
+        segment. Physical fingers always extend forward from wrist to MCP base midpoint, so
+        any frame with dot(Y_opt, base_mid - wrist) < 0 is rotated 180 deg around Z
+        (negating X and Y while preserving det(R) = +1 and Z).
+        """
+        from preprocess.AriaHandsOptimizer import AriaHandsOptimizer
+
+        for attr in ("hand_l", "hand_r"):
+            fixed = 0
+            seg_hands = []
+            for frame in hands.hands:
+                h = getattr(frame, attr)
+                seg_hands.append(h)
+                if h is None:
+                    continue
+                for pose_attr, ori_attr, wr_attr, tb_attr, ib_attr in (
+                    ("midpoint_pose_raw_world", "midpoint_orientation_raw_world",
+                     "wrist_pose_raw_world", "thumb_base_raw_world", "index_base_raw_world"),
+                    ("midpoint_pose_opt_world", "midpoint_orientation_opt_world",
+                     "wrist_pose_opt_world", "thumb_base_opt_world", "index_base_opt_world"),
+                ):
+                    pose = getattr(h, pose_attr, None)
+                    wrist = getattr(h, wr_attr, None)
+                    tb = getattr(h, tb_attr, None)
+                    ib = getattr(h, ib_attr, None)
+                    if pose is None or wrist is None or tb is None or ib is None:
+                        continue
+                    pose = np.asarray(pose, dtype=np.float64).reshape(4, 4).copy()
+                    wrist_p = np.asarray(wrist, dtype=np.float64).reshape(4, 4)[:3, 3]
+                    arm_vec = 0.5 * (np.asarray(tb, dtype=np.float64) + np.asarray(ib, dtype=np.float64)) - wrist_p
+                    if np.linalg.norm(arm_vec) < 1e-5:
+                        continue
+                    if float(np.dot(pose[:3, 1], arm_vec)) < 0.0:
+                        pose[:3, 0] = -pose[:3, 0]
+                        pose[:3, 1] = -pose[:3, 1]
+                        setattr(h, pose_attr, pose)
+                        setattr(h, ori_attr, pose[:3, :3].flatten())
+                        if pose_attr == "midpoint_pose_opt_world":
+                            fixed += 1
+            if fixed:
+                print(f"║ [StereoHands] Corrected {fixed} backward-flipped {attr} midpoint frames")
+                AriaHandsOptimizer._assign_angular_vel_from_rot(seg_hands, dt, key="midpoint")
 
     def _grasp(self, joints, anchored):
         pinch = np.linalg.norm(joints[4] - joints[8])
@@ -393,6 +441,7 @@ class StereoHaMeRHandsGenerator:
         self.shared._smooth_grasp_detection(hands, size=self.shared.cfg.grasp_smooth_win)
         AriaHandsGenerator._apply_hand_selection(self.shared, hands)
         AriaHandsOptimizer(self.shared.cfg, dt).run(hands)
+        self.enforce_midpoint_forward_orientation(hands, dt)
         self.shared._smooth_grasp_detection(hands, size=self.shared.cfg.grasp_smooth_win)
         for frame, row in zip(hands.hands, diagnostics):
             for side, attr in (("left", "hand_l"), ("right", "hand_r")):

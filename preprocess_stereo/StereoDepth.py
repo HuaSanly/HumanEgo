@@ -173,8 +173,26 @@ class FoundationStereoMatcher(BaseStereoMatcher):
             model_cfg.vit_size = sizes[variant]
             model_cfg.mixed_precision = self.mixed_precision
             model_cfg.valid_iters = self.iters
-            checkpoint_data = torch.load(checkpoint, map_location="cpu", weights_only=True)
-            self.model = model_class(model_cfg)
+            checkpoint_data = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            # Load cached torch.hub repos (e.g. facebookresearch/dinov2) locally without
+            # blocking on GitHub API validation when offline.
+            orig_hub_load = torch.hub.load
+
+            def _local_first_hub_load(repo_or_dir, model, *args, **kwargs):
+                if kwargs.get("source", "github") == "github" and isinstance(repo_or_dir, str) and "/" in repo_or_dir:
+                    hub_dir = Path(torch.hub.get_dir())
+                    slug = repo_or_dir.replace("/", "_")
+                    for candidate in (hub_dir / f"{slug}_main", hub_dir / f"{slug}_master"):
+                        if candidate.is_dir():
+                            local_kwargs = {k: v for k, v in kwargs.items() if k not in ("source", "skip_validation", "trust_repo")}
+                            return orig_hub_load(str(candidate), model, *args, source="local", **local_kwargs)
+                return orig_hub_load(repo_or_dir, model, *args, **kwargs)
+
+            torch.hub.load = _local_first_hub_load
+            try:
+                self.model = model_class(model_cfg)
+            finally:
+                torch.hub.load = orig_hub_load
             self.model.load_state_dict(checkpoint_data.get("model", checkpoint_data))
             self.model.to("cuda").eval()
         except Exception as error:

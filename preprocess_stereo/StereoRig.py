@@ -435,14 +435,16 @@ class StereoRig:
         if not np.isfinite(self.baseline_m) or self.baseline_m < 1e-6:
             raise ValueError("Stereo baseline is missing or degenerate")
 
-        rotation = self.T_left_to_right[:3, :3]
-        translation = self.T_left_to_right[:3, 3]
-        tx, ty, tz = translation
+        rotation = np.ascontiguousarray(self.T_left_to_right[:3, :3], dtype=np.float64)
+        translation = np.ascontiguousarray(self.T_left_to_right[:3, 3], dtype=np.float64).reshape(3, 1)
+        tx, ty, tz = translation.ravel()
         skew = np.array([[0, -tz, ty], [tz, 0, -tx], [-ty, tx, 0]])
         self.F_lr = np.linalg.inv(self.k_right).T @ skew @ rotation @ np.linalg.inv(self.k_left)
-        zero = np.zeros(5)
+        zero = np.zeros((5, 1), dtype=np.float64)
         self.R1, self.R2, self.P1, self.P2, self.Q, _, _ = cv2.stereoRectify(
-            self.k_left, zero, self.k_right, zero, self.resolution, rotation, translation,
+            np.ascontiguousarray(self.k_left, dtype=np.float64), zero,
+            np.ascontiguousarray(self.k_right, dtype=np.float64), zero,
+            self.resolution, rotation, translation,
             flags=cv2.CALIB_ZERO_DISPARITY, alpha=0,
         )
         self.focal_baseline_px_m = abs(float(self.P2[0, 3]))

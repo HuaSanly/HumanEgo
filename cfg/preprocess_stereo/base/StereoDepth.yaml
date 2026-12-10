@@ -18,6 +18,7 @@ foundation_stereo:
   lr_threshold_px: 1.5
 
 sgbm:
+  infer_scale: 0.5
   num_disparities: 192
   block_size: 5
   uniqueness_ratio: 10

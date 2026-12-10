@@ -71,8 +71,11 @@ class SGBMStereoMatcher(BaseStereoMatcher):
     def __init__(self, cfg):
         count = int(cfg.get("num_disparities", 192))
         block = int(cfg.get("block_size", 5))
-        if count <= 0 or count % 16 or block <= 0 or block % 2 == 0:
-            raise ValueError("SGBM requires positive num_disparities divisible by 16 and odd block_size")
+        self.scale = float(cfg.get("infer_scale", 1.0))
+        if count <= 0 or count % 16 or block <= 0 or block % 2 == 0 or not 0 < self.scale <= 1:
+            raise ValueError(
+                "SGBM requires positive num_disparities divisible by 16, odd block_size, and 0 < infer_scale <= 1"
+            )
         self.count = count
         options = dict(numDisparities=count, blockSize=block, P1=8 * block ** 2, P2=32 * block ** 2,
                        disp12MaxDiff=int(cfg.get("disp12_max_diff", 1)),
@@ -85,14 +88,26 @@ class SGBMStereoMatcher(BaseStereoMatcher):
         self.lr_threshold = float(cfg.get("lr_threshold_px", 1.0))
 
     def predict_disparity(self, left_rect_rgb, right_rect_rgb):
-        if left_rect_rgb.shape[1] <= self.count:
-            raise ValueError("SGBM image width must exceed num_disparities")
+        height, width = left_rect_rgb.shape[:2]
         left, right = [cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
                        for image in (left_rect_rgb, right_rect_rgb)]
+        if self.scale < 1.0:
+            sw, sh = max(1, round(width * self.scale)), max(1, round(height * self.scale))
+            left = cv2.resize(left, (sw, sh), interpolation=cv2.INTER_AREA)
+            right = cv2.resize(right, (sw, sh), interpolation=cv2.INTER_AREA)
+        else:
+            sw, sh = width, height
+        if sw <= self.count:
+            raise ValueError("SGBM image width must exceed num_disparities")
         disparity = self.left.compute(left, right).astype(np.float32) / 16
         reverse = self.right.compute(right, left).astype(np.float32) / 16
         reverse[reverse < -self.count] = np.nan
-        return disparity, _left_right_valid(disparity, reverse, self.lr_threshold)
+        valid = _left_right_valid(disparity, reverse, self.lr_threshold)
+        if (sw, sh) != (width, height):
+            # Nearest-neighbor preserves crisp object boundaries without bleeding invalid disparity.
+            disparity = cv2.resize(disparity, (width, height), interpolation=cv2.INTER_NEAREST) * (width / sw)
+            valid = cv2.resize(valid.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST) > 0
+        return disparity, valid
 
     def release(self):
         self.left = self.right = None

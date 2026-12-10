@@ -130,7 +130,7 @@ def test_sgbm_slanted_plane_lr_occlusion_and_mm_codec():
     slope, offset = 0.018, 14.0
     gt_disp = offset + slope * x
     right = cv2.remap(gray, (x + offset) / (1 - slope), y, cv2.INTER_LINEAR)
-    matcher = SGBMStereoMatcher({**_config("StereoDepth")["sgbm"], "num_disparities": 64})
+    matcher = SGBMStereoMatcher({**_config("StereoDepth")["sgbm"], "num_disparities": 64, "infer_scale": 1.0})
     left_rgb = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
     disp, valid = matcher.predict_disparity(left_rgb, cv2.cvtColor(right, cv2.COLOR_GRAY2RGB))
     roi = np.s_[12:-12, 90:-90]

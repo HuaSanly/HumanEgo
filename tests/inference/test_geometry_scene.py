@@ -690,3 +690,185 @@ def test_canvas_disk_error_does_not_prevent_prepared_observation(tmp_path):
     p.masks = {key: np.zeros((480, 640), bool) for key in ("obj1", "obj2", "arms")}
     prepared = HumanEgoProcessor(p.config, p)(observation())
     assert prepared.clean_bgr.shape == (1232, 1624, 3)
+
+
+def _install_fake_hf_hub(monkeypatch, download=None, *, offline=False):
+    import sys
+    import types
+
+    class FakeLocalEntryNotFoundError(FileNotFoundError):
+        pass
+
+    hf_mod = types.ModuleType("huggingface_hub")
+    hf_mod.__path__ = []
+    constants_mod = types.ModuleType("huggingface_hub.constants")
+    constants_mod.HF_HUB_OFFLINE = offline
+    errors_mod = types.ModuleType("huggingface_hub.errors")
+    errors_mod.LocalEntryNotFoundError = FakeLocalEntryNotFoundError
+    hf_mod.constants = constants_mod
+    hf_mod.errors = errors_mod
+    if download is not None:
+        hf_mod.hf_hub_download = download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hf_mod)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.constants", constants_mod)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.errors", errors_mod)
+    return FakeLocalEntryNotFoundError
+
+
+def test_resolve_hub_file_prefers_local_paths_and_cache(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from lerobot_policy_humanego.perception import _resolve_hub_file
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    download = Mock(return_value="/cached/model.pt")
+    not_found = _install_fake_hf_hub(monkeypatch, download=download)
+
+    direct_file = tmp_path / "weights.onnx"
+    direct_file.write_bytes(b"ok")
+    assert _resolve_hub_file("org/repo", str(direct_file), revision="rev") == str(
+        direct_file
+    )
+    assert _resolve_hub_file(str(direct_file), "ignored.pt", revision="rev") == str(
+        direct_file
+    )
+    assert _resolve_hub_file(str(tmp_path), "weights.onnx", revision="rev") == str(
+        direct_file
+    )
+    with pytest.raises(FileNotFoundError):
+        _resolve_hub_file(str(tmp_path / "missing.pt"), "weights.onnx")
+    download.assert_not_called()
+
+    assert _resolve_hub_file("org/repo", "file.pt", revision="rev1") == "/cached/model.pt"
+    download.assert_called_once_with(
+        "org/repo", "file.pt", revision="rev1", local_files_only=True
+    )
+
+    download.reset_mock()
+    download.side_effect = [not_found("missing"), "/downloaded/model.pt"]
+    assert (
+        _resolve_hub_file("org/repo", "file.pt", revision="rev1")
+        == "/downloaded/model.pt"
+    )
+    assert download.call_args_list[0].kwargs == {
+        "revision": "rev1",
+        "local_files_only": True,
+    }
+    assert download.call_args_list[1].kwargs == {"revision": "rev1"}
+
+    download.reset_mock()
+    download.side_effect = not_found("missing")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    with pytest.raises(not_found):
+        _resolve_hub_file("org/repo", "file.pt", revision="rev1")
+    download.assert_called_once_with(
+        "org/repo", "file.pt", revision="rev1", local_files_only=True
+    )
+
+
+def test_load_pretrained_local_first_prefers_local_dir_and_cache(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from lerobot_policy_humanego.perception import _load_pretrained_local_first
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    _install_fake_hf_hub(monkeypatch)
+    loader = Mock()
+    loader.from_pretrained.return_value = "loaded"
+
+    local_dir = tmp_path / "dino"
+    local_dir.mkdir()
+    assert (
+        _load_pretrained_local_first(
+            loader, str(local_dir), revision="rev1", backend="pil"
+        )
+        == "loaded"
+    )
+    loader.from_pretrained.assert_called_once_with(
+        str(local_dir), local_files_only=True, backend="pil"
+    )
+
+    loader.from_pretrained.reset_mock()
+    assert (
+        _load_pretrained_local_first(
+            loader, "IDEA-Research/grounding-dino-tiny", revision="rev1", backend="pil"
+        )
+        == "loaded"
+    )
+    loader.from_pretrained.assert_called_once_with(
+        "IDEA-Research/grounding-dino-tiny",
+        revision="rev1",
+        local_files_only=True,
+        backend="pil",
+    )
+
+    loader.from_pretrained.reset_mock()
+    loader.from_pretrained.side_effect = [OSError("cache miss"), "downloaded"]
+    assert (
+        _load_pretrained_local_first(
+            loader, "IDEA-Research/grounding-dino-tiny", revision="rev1", backend="pil"
+        )
+        == "downloaded"
+    )
+    assert loader.from_pretrained.call_args_list[0].kwargs == {
+        "revision": "rev1",
+        "local_files_only": True,
+        "backend": "pil",
+    }
+    assert loader.from_pretrained.call_args_list[1].kwargs == {
+        "revision": "rev1",
+        "backend": "pil",
+    }
+
+    loader.from_pretrained.reset_mock()
+    loader.from_pretrained.side_effect = OSError("cache miss")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    with pytest.raises(OSError, match="cache miss"):
+        _load_pretrained_local_first(
+            loader, "IDEA-Research/grounding-dino-tiny", revision="rev1"
+        )
+    loader.from_pretrained.assert_called_once_with(
+        "IDEA-Research/grounding-dino-tiny", revision="rev1", local_files_only=True
+    )
+
+
+def test_load_kernel_local_first_prefers_cached_kernel(tmp_path, monkeypatch):
+    import sys
+    import types
+    from unittest.mock import Mock
+    from lerobot_policy_humanego.perception import _load_kernel_local_first
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    not_found = _install_fake_hf_hub(monkeypatch)
+    kernels_mod = types.ModuleType("kernels")
+    kernels_mod.install_kernel = Mock(return_value=("deformable_detr", tmp_path))
+    kernels_mod.get_local_kernel = Mock(return_value="local_kernel")
+    kernels_mod.get_kernel = Mock(return_value="remote_kernel")
+    monkeypatch.setitem(sys.modules, "kernels", kernels_mod)
+
+    assert (
+        _load_kernel_local_first("kernels-community/deformable-detr", revision="abc")
+        == "local_kernel"
+    )
+    kernels_mod.install_kernel.assert_called_once_with(
+        "kernels-community/deformable-detr", revision="abc", local_files_only=True
+    )
+    kernels_mod.get_local_kernel.assert_called_once_with(tmp_path, "deformable_detr")
+    kernels_mod.get_kernel.assert_not_called()
+
+    kernels_mod.install_kernel.reset_mock()
+    kernels_mod.get_local_kernel.reset_mock()
+    kernels_mod.install_kernel.side_effect = not_found("missing")
+    assert (
+        _load_kernel_local_first("kernels-community/deformable-detr", revision="abc")
+        == "remote_kernel"
+    )
+    kernels_mod.get_kernel.assert_called_once_with(
+        "kernels-community/deformable-detr", revision="abc"
+    )
+
+    kernels_mod.install_kernel.reset_mock()
+    kernels_mod.get_kernel.reset_mock()
+    kernels_mod.install_kernel.side_effect = FileNotFoundError("variant missing")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    with pytest.raises(FileNotFoundError):
+        _load_kernel_local_first("kernels-community/deformable-detr", revision="abc")
+    kernels_mod.get_kernel.assert_not_called()

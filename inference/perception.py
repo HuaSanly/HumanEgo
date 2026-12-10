@@ -4,6 +4,8 @@ from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import logging
+import os
+from pathlib import Path
 import time
 
 import cv2
@@ -49,11 +51,105 @@ def split_mask_by_x(mask: np.ndarray, split_x: int) -> dict[str, np.ndarray]:
     return {"right": right, "left": left}
 
 
+def _is_hf_offline() -> bool:
+    if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {
+        "1",
+        "on",
+        "yes",
+        "true",
+    }:
+        return True
+    from huggingface_hub import constants
+
+    return bool(constants.HF_HUB_OFFLINE)
+
+
+def _resolve_hub_file(
+    repo_id: str, filename: str, *, revision: str | None = None
+) -> str:
+    local_file = Path(filename).expanduser()
+    if local_file.is_absolute():
+        if local_file.is_file():
+            return str(local_file)
+        raise FileNotFoundError(f"Local weight file not found: {local_file}")
+    local_repo = Path(repo_id).expanduser()
+    if local_repo.is_file():
+        return str(local_repo)
+    if local_repo.is_dir():
+        candidate = local_repo / filename
+        if candidate.is_file():
+            return str(candidate)
+        raise FileNotFoundError(f"Local weight file not found: {candidate}")
+    if local_repo.is_absolute():
+        raise FileNotFoundError(f"Local weight path not found: {local_repo}")
+
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        return hf_hub_download(
+            repo_id, filename, revision=revision, local_files_only=True
+        )
+    except LocalEntryNotFoundError:
+        if _is_hf_offline():
+            raise
+        logger.info(
+            "Local cache miss for %s/%s (revision=%s); downloading from Hub",
+            repo_id,
+            filename,
+            revision,
+        )
+        return hf_hub_download(repo_id, filename, revision=revision)
+
+
+def _load_pretrained_local_first(
+    loader, repo_or_path: str, *, revision: str | None = None, **kwargs
+):
+    local_path = Path(repo_or_path).expanduser()
+    if local_path.is_dir():
+        return loader.from_pretrained(str(local_path), local_files_only=True, **kwargs)
+    if local_path.is_absolute():
+        raise FileNotFoundError(f"Local pretrained directory not found: {local_path}")
+
+    try:
+        return loader.from_pretrained(
+            repo_or_path, revision=revision, local_files_only=True, **kwargs
+        )
+    except OSError:
+        if _is_hf_offline():
+            raise
+        logger.info(
+            "Local cache miss for %s (revision=%s); downloading from Hub",
+            repo_or_path,
+            revision,
+        )
+        return loader.from_pretrained(repo_or_path, revision=revision, **kwargs)
+
+
+def _load_kernel_local_first(repo_id: str, *, revision: str):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from kernels import get_kernel, get_local_kernel, install_kernel
+
+    try:
+        package_name, variant_path = install_kernel(
+            repo_id, revision=revision, local_files_only=True
+        )
+    except (LocalEntryNotFoundError, FileNotFoundError):
+        if _is_hf_offline():
+            raise
+        logger.info(
+            "Local cache miss for kernel %s (revision=%s); downloading from Hub",
+            repo_id,
+            revision,
+        )
+        return get_kernel(repo_id, revision=revision)
+    return get_local_kernel(variant_path, package_name)
+
+
 class Segmentation:
     """DINO uses PIL RGB; SAM encodes each RGB image once for all prompts."""
 
     def __init__(self, config):
-        from huggingface_hub import hf_hub_download
         from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
         from sam2.build_sam import build_sam2
         from sam2.sam2_image_predictor import SAM2ImagePredictor
@@ -67,22 +163,27 @@ class Segmentation:
         for precision in (self.dino_precision, self.sam_precision):
             if precision not in ("float32", "float16", "bfloat16"):
                 raise ValueError(f"Unsupported segmentation precision: {precision}")
-        self.processor = AutoProcessor.from_pretrained(
-            opts["dino_model_id"], revision=opts["dino_revision"], backend="pil"
+        self.processor = _load_pretrained_local_first(
+            AutoProcessor,
+            opts["dino_model_id"],
+            revision=opts["dino_revision"],
+            backend="pil",
         )
         self.processor.image_processor.size = {
             "shortest_edge": opts.get("dino_shortest_edge", 800),
             "longest_edge": 1333,
         }
         self.model = (
-            AutoModelForZeroShotObjectDetection.from_pretrained(
-                opts["dino_model_id"], revision=opts["dino_revision"]
+            _load_pretrained_local_first(
+                AutoModelForZeroShotObjectDetection,
+                opts["dino_model_id"],
+                revision=opts["dino_revision"],
             )
             .to(self.device)
             .eval()
         )
         self.set_dino_kernel(opts.get("dino_cuda_kernel_revision"))
-        checkpoint = hf_hub_download(
+        checkpoint = _resolve_hub_file(
             opts["sam2_repo_id"], "sam2_hiera_tiny.pt", revision=opts["sam2_revision"]
         )
         self.sam = SAM2ImagePredictor(
@@ -100,9 +201,9 @@ class Segmentation:
         )
 
         if revision:
-            from kernels import get_kernel
-
-            kernel = get_kernel("kernels-community/deformable-detr", revision=revision)
+            kernel = _load_kernel_local_first(
+                "kernels-community/deformable-detr", revision=revision
+            )
 
             def forward(
                 value,
@@ -291,10 +392,9 @@ class Inpainter:
     def __init__(self, config):
         import torch  # Load CUDA/cuDNN libraries before ONNX Runtime.
         import onnxruntime as ort
-        from huggingface_hub import hf_hub_download
 
         self.opts = config.perception["lama"]
-        path = hf_hub_download(
+        path = _resolve_hub_file(
             self.opts["repo_id"], self.opts["filename"], revision=self.opts["revision"]
         )
         ort.preload_dlls()

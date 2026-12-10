@@ -57,7 +57,7 @@ humanego-policy-server --config_path cfg/inference/params.yaml --task serve_brea
 
 参考坐标系由权重旁的训练 `config.json` 中的 `frame_mode` 决定。`anchor_key` 指定放置区域，其余 `object_prompts` 中的物体可被抓取。对象键按训练约定排序，第一个键用于模型的物体标记、区域注意力，以及 `anchor_frame` 的固定参考。换权重时保留训练中的物体键及 `rendering.object_colors` 中对应的颜色。例如 `serve_bread` 使用 `obj1` 表示面包、`obj2` 表示盘子，因此设置 `anchor_key: obj2`。
 
-DINO、SAM2 和启用时的 LaMa 按固定 Hub revision 从缓存加载。缓存完整时可设 `HF_HUB_OFFLINE=1`。
+DINO、SAM2 和启用时的 LaMa 优先直接从本地路径或本地 Hugging Face 缓存按固定 Hub revision 加载，本地已有权重时不发起网络请求；仅在本地缓存缺失且未设置 `HF_HUB_OFFLINE=1` 时回退联网下载。
 
 ### 去臂 A/B 对比
 
@@ -171,7 +171,7 @@ deployment:
 
 DINO 与 SAM 默认分别使用 `segmentation.dino_precision: float16`、`sam_precision: float16` 的局部 autocast，原策略和 LaMa 使用 FP32。可设置 `float32` 回退，`bfloat16` 仅用于显式实验。
 
-默认 DINO 保留 800 短边、完整编码器/解码器和 900 queries。`dino_cuda_kernel_revision` 固定融合可变形注意力算子的 Hub commit，使用 `kernels==0.12.3` 加载匹配 Torch 2.7 / CUDA 12.6 的预编译算子；采样和累加输入统一为 FP32，避免 autocast 混合 dtype 导致错误。首次运行需联网填充算子缓存，完整缓存后支持 `HF_HUB_OFFLINE=1`。将 revision 设为 `null` 可使用原 PyTorch 算子。
+默认 DINO 保留 800 短边、完整编码器/解码器和 900 queries。`dino_cuda_kernel_revision` 固定融合可变形注意力算子的 Hub commit，使用 `kernels==0.12.3` 加载匹配 Torch 2.7 / CUDA 12.6 的预编译算子；采样和累加输入统一为 FP32，避免 autocast 混合 dtype 导致错误。首次运行在本地缓存缺失时联网填充算子缓存，本地已有缓存后直接离线加载，无需再访问网络（设置 `HF_HUB_OFFLINE=1` 可禁止回退联网）。将 revision 设为 `null` 可使用原 PyTorch 算子。
 
 LaMa 默认 `static_batch: true`、`cuda_graph: true`：固定 batch=1，在启动预热时捕获 CUDA Graph，后续请求更新固定 GPU 输入缓冲并回放；输出同样绑定固定地址。ORT 按调用线程缓存 Graph，因此启动预热和正式请求都通过同一个 LaMa 执行线程，避免 worker 首请求重新捕获。reset 保留这些缓冲，但每次请求都会更新图像和 mask。该实例与场景处理器一样按请求串行使用。
 

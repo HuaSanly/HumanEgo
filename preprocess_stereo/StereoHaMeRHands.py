@@ -240,9 +240,10 @@ class StereoHaMeRHandsGenerator:
             )
             if result is None or not np.isfinite(result["joints_3d"]).all():
                 continue
-            det_conf = max(0.5, float(det["confidence"])) if det.get("ego_mode") else float(det["confidence"])
-            hamer_conf = float(result.get("confidence", 1.0))
-            confidence = float(det_conf * hamer_conf)
+            # Do not multiply by HaMeR's raw monocular confidence: on high-res PICO frames its
+            # hardcoded focal length puts raw wrist_z > 3.0m and triggers a 0.15 floor, whereas
+            # stereo depth replaces monocular Z. Downweight only when core palm joints are off-screen.
+            confidence = max(0.5, float(det["confidence"])) if det.get("ego_mode") else float(det["confidence"])
             # Prefer HaMeR's MANO-consistent 2D projections when finite and in-bounds so
             # 2D targets match MANO joint semantics (avoiding ViTPose occluded/COCO offsets),
             # falling back to detector landmarks where needed.
@@ -253,6 +254,12 @@ class StereoHaMeRHandsGenerator:
                         & (hamer_uv[:, 0] >= 0) & (hamer_uv[:, 0] < w_img)
                         & (hamer_uv[:, 1] >= 0) & (hamer_uv[:, 1] < h_img))
             uv = np.where(hamer_ok[:, None], hamer_uv, det_uv)
+            in_bounds = (np.isfinite(uv).all(axis=1)
+                         & (uv[:, 0] >= 0) & (uv[:, 0] < w_img)
+                         & (uv[:, 1] >= 0) & (uv[:, 1] < h_img))
+            core_visible = int(np.count_nonzero(in_bounds[list(_CORE)]))
+            if core_visible < 4:
+                confidence *= core_visible / float(len(_CORE))
             if np.count_nonzero(np.isfinite(uv).all(axis=1)) < 4:
                 continue
             if side in observations and confidence <= observations[side]["confidence"]:

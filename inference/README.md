@@ -33,7 +33,7 @@ bash setup.sh inference
 | `intrinsics.yaml` | 左右校正内参、`image_size_hw: [480,640]`、`rectified: true` |
 | `extrinsics.yaml` | 米制 `T_left_from_right`、`T_EE_from_hand` |
 
-`params.yaml` 中的 `task: pick_cube` 选择默认任务。`tasks_dir: tasks` 相对于 `params.yaml`，省略时也默认使用 `tasks`。任务名对应文件名，例如 `serve_bread` 对应 `cfg/inference/tasks/serve_bread.yaml`。任务文件必须包含 `ckpt`、`anchor_key` 和 `object_prompts`。任务文件可覆盖 `noise_seed`、`noise_path`，或合并 `object_colors`、`grasp_assist`。其中的 `ckpt` 和 `noise_path` 相对于任务文件解析。
+`params.yaml` 中的 `task: pick_cube` 选择默认任务。`tasks_dir: tasks` 相对于 `params.yaml`，省略时也默认使用 `tasks`。任务名对应文件名，例如 `serve_bread` 对应 `cfg/inference/tasks/serve_bread.yaml`。任务文件必须包含 `ckpt`、`anchor_key` 和 `object_prompts`。任务文件可覆盖 `noise_seed`、`noise_path`，或合并 `object_colors`、`grasp_assist`、`placement_clearance`。其中的 `ckpt` 和 `noise_path` 相对于任务文件解析。
 
 配置了任务时，任务中的字段优先于同名的内联配置。旧版配置可继续在 `policy` 和 `perception` 中定义任务参数。
 
@@ -94,6 +94,14 @@ DINO、SAM2 和启用时的 LaMa 优先直接从本地路径或本地 Hugging Fa
 `deployment.trajectory_smoothing.enabled` 默认是 `false`。设为 `true` 并重启后，服务从每次观测的实测末端位姿出发，对 50 步目标位置做 EMA，对姿态做 Slerp。`alpha_pos` 和 `alpha_rot` 表示上一平滑位姿的权重，默认均为 `0.5`，取值为 `[0, 1)`。`0` 直通对应分量。权重越大，位姿响应越慢。夹爪概率、`done_prob` 和 30 Hz 动作频率沿用原有约定。
 
 回放时可开启 `full` 诊断，用 `output/predicted_ee_actions.npy` 和 `output/published_actions.npy` 对比解码预测与已发布动作，检查相邻点的位移、转角和夹爪闭合时的末端位置。
+
+### 放置净空保护
+
+`deployment.placement_clearance.enabled` 默认为 `false`。开启后，仅在当前手臂已锁定物体、目标容器可用且其局部支撑平面及顶部高度通过质检时检查净空。`require_closed_gripper` 默认为 `true`，此时还要求实测夹爪值 `> 0.5`。`target_object_key: null` 使用 `scene.model_anchor_key`，即排序后的第一个物体键。`pick_cube` 的容器是默认目标 `obj1`。`serve_bread` 可设置 `target_object_key: obj2` 选择盘子。目标键与手中锁定物体相同时跳过。可通过 `arms.right` 和 `arms.left` 分别覆盖，也可在任务 YAML 中合并配置。
+
+保护在轨迹平滑和抓取辅助之后执行。目标高度取 `h_top_m + clearance_above_top_m`（余量默认 `0.04` m）与 `min_height_m`（默认 `0.0` m）中的较大值。水平保护半径是在目标估计半径上加 `horizontal_margin_m`（默认 `0.06` m），边缘外侧按 `horizontal_blend_m`（默认 `0.05` m）平滑降低权重，设为 `0` 时使用硬边界。范围内低于目标高度的手部沿支撑面法向量抬升，每步以 `max_lift_m`（默认 `0.12` m）为上限。修正只改变末端位置，保留姿态、夹爪概率和 `done_prob`。
+
+发生抬升时，`placement_clearance_applied` 日志记录手臂、目标、估计顶部高度、目标净空高度、受影响步数及最大抬升量。`full` 诊断保存 `output/placement_clearance.json` 和 `output/clearance_guarded_ee_actions.npy`。采用 `single_left` 或 `bimanual` 模式时，文件位于对应的 `output/<side>/` 下。
 
 ## 实时运行日志
 

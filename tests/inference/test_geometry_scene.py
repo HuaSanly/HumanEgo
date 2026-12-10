@@ -242,6 +242,9 @@ def test_volume_center_uses_half_top_with_support_clearance(support_height):
 
     assert info["method"] == "local_support_half_top"
     assert info["h_top_m"] == pytest.approx(support_height, abs=1e-6)
+    np.testing.assert_allclose(info["support_normal_cam"], normal, atol=1e-6)
+    assert info["support_intercept_m"] == pytest.approx(intercept, abs=1e-6)
+    assert 0.012 < info["horiz_radius_m"] < 0.025
     height = center @ normal + intercept
     assert height == pytest.approx(max(support_height / 2, 0.008), abs=1e-6)
     assert height >= 0.008 - 1e-6
@@ -262,6 +265,7 @@ def test_volume_center_rejects_implausible_support_heights(support_height):
     assert info["method"] == "bbox_ray_fallback"
     assert info["fallback_reason"] == "support_height_out_of_range"
     assert info["h_top_m"] == pytest.approx(support_height, abs=1e-6)
+    assert {"support_normal_cam", "support_intercept_m", "horiz_radius_m"}.isdisjoint(info)
     if support_height:
         assert info["h_top_m"] > 2.0 * info["w_min_m"]
     ray = surface_center / np.linalg.norm(surface_center)

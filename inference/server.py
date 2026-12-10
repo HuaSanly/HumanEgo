@@ -28,6 +28,7 @@ from .config import (
     InferenceConfig,
     grasp_assist_for_side,
     load_config,
+    placement_clearance_for_side,
     policy_files,
     validate_runtime_config,
 )
@@ -151,6 +152,12 @@ def _artifact_identity(config, cfg, hashes, noise_hash, ode_options) -> str:
         for side in ARM_SIDES[arm_mode]
     ):
         fingerprint["grasp_assist"] = grasp_assist
+    placement_clearance = config.deployment.get("placement_clearance", {})
+    if any(
+        placement_clearance_for_side(placement_clearance, side).get("enabled", False)
+        for side in ARM_SIDES[arm_mode]
+    ):
+        fingerprint["placement_clearance"] = placement_clearance
     return "sha256:" + hashlib.sha256(
         json.dumps(fingerprint, sort_keys=True, allow_nan=False).encode("utf-8")
     ).hexdigest()

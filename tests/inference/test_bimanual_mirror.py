@@ -169,7 +169,12 @@ def test_bimanual_scene_initializes_inactive_arm_and_updates_only_active_request
         return np.column_stack(((x - 320) / 500, (y - 240) / 500, np.full(len(x), 0.8)))
 
     def volume_center(depth, mask, points, center, **kwargs):
-        return center + [0.02, 0, 0], {"offset_cam_m": [0.02, 0, 0]}
+        return center + [0.02, 0, 0], {
+            "offset_cam_m": [0.02, 0, 0],
+            "support_normal_cam": [0.6, 0.0, -0.8],
+            "support_intercept_m": 0.75,
+            "horiz_radius_m": 0.04,
+        }
 
     now = [0.0]
     inpaint = Mock(side_effect=lambda image, mask, protected: image)
@@ -203,6 +208,17 @@ def test_bimanual_scene_initializes_inactive_arm_and_updates_only_active_request
     np.testing.assert_allclose(
         lobj.T_in_cam[:3, :3] @ lobj.grasp_center_local, [-0.02, 0, 0], atol=1e-7
     )
+    right_info = right.objects["obj1"].grasp_center_info
+    left_info = left.objects["obj1"].grasp_center_info
+    assert right_info["support_normal_cam"] == [0.6, 0.0, -0.8]
+    assert left_info == right_info | {
+        "offset_cam_m": [-0.02, 0, 0], "support_normal_cam": [-0.6, 0.0, -0.8],
+    }
+    right_center = right.objects["obj1"].T_in_cam[:3, 3]
+    left_center = left.objects["obj1"].T_in_cam[:3, 3]
+    right_height = right_center @ right_info["support_normal_cam"] + right_info["support_intercept_m"]
+    left_height = left_center @ left_info["support_normal_cam"] + left_info["support_intercept_m"]
+    assert left_height == pytest.approx(right_height)
     perception.segmentation.segment.assert_called_once()
     assert perception.segmentation.segment.call_args.kwargs["multi_instance_keys"] == {"obj2"}
     perception.stereo.estimate.assert_called_once()

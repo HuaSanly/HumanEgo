@@ -273,6 +273,11 @@ def _support_center_offset(ring_pts, obj_pts, p_vis, r_hat, w_min_m):
     if horiz_norm > 1e-4:
         horiz_shift = float(np.clip(0.20 * h_top, 0.0, 0.010))
         offset_cam += horiz_shift * (r_horiz / horiz_norm)
+    rel = obj_pts - p_vis
+    horiz = rel - (rel @ normal)[:, None] * normal
+    horiz_radius_m = (
+        float(np.percentile(np.linalg.norm(horiz, axis=1), 95)) if len(obj_pts) else 0.0
+    )
     return offset_cam, {
         "method": "local_support_half_top",
         "h_top_m": h_top,
@@ -282,4 +287,7 @@ def _support_center_offset(ring_pts, obj_pts, p_vis, r_hat, w_min_m):
         "horiz_shift_m": horiz_shift,
         "inlier_ratio": inlier_ratio,
         "plane_residual_m": median_residual,
+        "support_normal_cam": normal.tolist(),
+        "support_intercept_m": float(intercept),
+        "horiz_radius_m": horiz_radius_m,
     }

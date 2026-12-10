@@ -11,7 +11,13 @@ from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.inference import ChunkPolicySpec, ExecutionMode
 from scipy.spatial.transform import Rotation, Slerp
 
-from .config import ARM_SIDES, InferenceConfig, grasp_assist_for_side
+from .config import (
+    ARM_SIDES,
+    InferenceConfig,
+    _is_finite_number,
+    grasp_assist_for_side,
+    placement_clearance_for_side,
+)
 from .configuration_humanego import HumanEgoConfig
 from .data_types import PreparedObservation
 from .diagnostics import current_trace
@@ -249,6 +255,97 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
     }
 
 
+def _guard_placement_clearance(poses, scene, T_align, settings):
+    """Lift the hand over the placement target along its support-plane normal."""
+    if not (
+        settings.get("enabled", False) is True
+        and scene.latched_object is not None
+        and (not settings.get("require_closed_gripper", True) or scene.gripper > 0.5)
+        and scene.objects
+    ):
+        return poses, None
+
+    target_key = settings["target_object_key"] or scene.model_anchor_key
+    if target_key == scene.latched_object:
+        return poses, None
+    obj = scene.objects.get(target_key)
+    info = getattr(obj, "grasp_center_info", None)
+    if not isinstance(info, dict):
+        return poses, None
+    h_top_m = info.get("h_top_m")
+    intercept = info.get("support_intercept_m")
+    if not (_is_finite_number(h_top_m) and h_top_m > 0 and _is_finite_number(intercept)):
+        return poses, None
+    try:
+        normal = np.asarray(info.get("support_normal_cam"))
+    except (TypeError, ValueError):
+        return poses, None
+    if normal.shape != (3,) or normal.dtype.kind not in "fiu" or not np.isfinite(normal).all():
+        return poses, None
+    normal = normal.astype(np.float64, copy=False)
+    normal_length = np.linalg.norm(normal)
+    if not 0.99 <= normal_length <= 1.01:
+        return poses, None
+    normal = normal / normal_length
+
+    obj_center_cam = np.asarray(obj.T_in_cam[:3, 3], dtype=np.float64)
+    T_align = np.asarray(T_align, dtype=np.float64)
+    if not (
+        settings["max_lift_m"] > 0
+        and len(poses)
+        and np.isfinite(poses).all()
+        and np.isfinite(obj_center_cam).all()
+        and T_align.shape == (4, 4)
+        and np.isfinite(T_align).all()
+    ):
+        return poses, None
+
+    min_surface_height_m = max(
+        float(h_top_m) + settings["clearance_above_top_m"], settings["min_height_m"]
+    )
+    obj_radius_m = info.get("horiz_radius_m")
+    if not (_is_finite_number(obj_radius_m) and obj_radius_m >= 0):
+        width_m = info.get("w_min_m")
+        obj_radius_m = 0.5 * width_m if _is_finite_number(width_m) and width_m >= 0 else 0.0
+    inner_radius_m = obj_radius_m + settings["horizontal_margin_m"]
+    blend_m = settings["horizontal_blend_m"]
+    outer_radius_m = inner_radius_m + blend_m
+    if not (math.isfinite(min_surface_height_m) and math.isfinite(outer_radius_m)):
+        return poses, None
+
+    hand_positions = poses[:, :3, :3] @ T_align[:3, 3] + poses[:, :3, 3]
+    heights = hand_positions @ normal + intercept
+    rel = hand_positions - obj_center_cam
+    rel_horiz = rel - (rel @ normal)[:, None] * normal
+    horiz_dist = np.linalg.norm(rel_horiz, axis=1)
+    if not (np.isfinite(heights).all() and np.isfinite(horiz_dist).all()):
+        return poses, None
+    if blend_m > 0:
+        weights = _smoothstep((outer_radius_m - horiz_dist) / blend_m)
+    else:
+        weights = (horiz_dist <= inner_radius_m).astype(np.float64)
+    deficit = np.maximum(0.0, min_surface_height_m - heights)
+    lifts = np.minimum(weights * deficit, settings["max_lift_m"])
+    max_lift = float(np.max(lifts))
+    if not math.isfinite(max_lift) or max_lift <= 1e-9:
+        return poses, None
+
+    guarded = poses.copy()
+    guarded[:, :3, 3] = poses[:, :3, 3] + lifts[:, None] * normal
+    affected = lifts > 1e-9
+    return guarded, {
+        "target_object_key": target_key,
+        "h_top_m": float(h_top_m),
+        "min_surface_height_m": float(min_surface_height_m),
+        "obj_horiz_radius_m": float(obj_radius_m),
+        "inner_radius_m": float(inner_radius_m),
+        "affected_steps": int(np.count_nonzero(affected)),
+        "max_lift_m": max_lift,
+        "min_input_height_m": float(np.min(heights[affected])),
+        "min_guarded_height_m": float(np.min((heights + lifts)[affected])),
+    }
+
+
 def _smooth_ee_poses(poses, measured_ee, *, alpha_pos, alpha_rot):
     """Apply position EMA and rotation Slerp from the measured EE pose."""
     smoothed = poses.copy()
@@ -330,6 +427,7 @@ class HumanEgoPolicy(PreTrainedPolicy):
         )
         self.arm_mode = serving_config.deployment.get("arm_mode", "single_right")
         self.grasp_assist = serving_config.deployment.get("grasp_assist", {})
+        self.placement_clearance = serving_config.deployment.get("placement_clearance", {})
         self.trajectory_smoothing = serving_config.deployment.get(
             "trajectory_smoothing", {}
         )
@@ -514,6 +612,26 @@ class HumanEgoPolicy(PreTrainedPolicy):
             if trace:
                 trace.json(f"{output_dir}/grasp_assist.json", assist)
                 trace.array(f"{output_dir}/assisted_ee_actions.npy", _pack_actions(poses, grasp))
+        poses, clearance = _guard_placement_clearance(
+            poses, scene, alignment, placement_clearance_for_side(self.placement_clearance, side)
+        )
+        if clearance is not None:
+            logger.info(
+                "placement_clearance_applied %s side=%s target=%s h_top_m=%.4f "
+                "min_height_m=%.4f affected_steps=%d max_lift_m=%.4f",
+                request_tag(),
+                side,
+                clearance["target_object_key"],
+                clearance["h_top_m"],
+                clearance["min_surface_height_m"],
+                clearance["affected_steps"],
+                clearance["max_lift_m"],
+            )
+            if trace:
+                trace.json(f"{output_dir}/placement_clearance.json", clearance)
+                trace.array(
+                    f"{output_dir}/clearance_guarded_ee_actions.npy", _pack_actions(poses, grasp)
+                )
         if side == "left":
             poses = mirror_pose(poses)
         actions = _pack_actions(poses, grasp)

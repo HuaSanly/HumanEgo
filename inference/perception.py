@@ -695,9 +695,10 @@ class Perception:
                 pts[:, 0] *= -1
                 if center_cam is not None:
                     center_cam = center_cam * [-1, 1, 1]
-                    if grasp_info and "offset_cam_m" in grasp_info:
-                        dx, dy, dz = grasp_info["offset_cam_m"]
-                        grasp_info = grasp_info | {"offset_cam_m": [-dx, dy, dz]}
+                    for field in ("offset_cam_m", "support_normal_cam"):
+                        if grasp_info and field in grasp_info:
+                            x, y, z = grasp_info[field]
+                            grasp_info = grasp_info | {field: [-x, y, z]}
             T, _ = estimate_frame_pca1(
                 pts,
                 is_anchor=is_anchor,

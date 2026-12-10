@@ -44,6 +44,7 @@ def adapter_input(frame_mode="anchor_frame"):
     adapter.arm_mode = "single_right"
     adapter.T_align = np.eye(4)
     adapter.grasp_assist = {}
+    adapter.placement_clearance = {}
     adapter.trajectory_smoothing = {}
     image = np.zeros((480, 640, 3), np.uint8)
     obj = ObjectState(np.eye(4))

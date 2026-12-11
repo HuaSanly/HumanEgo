@@ -458,6 +458,19 @@ def test_dense_cloud_fuses_window_frames_in_cam0(monkeypatch):
     np.testing.assert_allclose(cloud, expected[np.linspace(0, len(expected) - 1, 10, dtype=int)], atol=1e-12)
 
 
+def test_filter_mask_to_target_rejects_background_blob():
+    from preprocess_stereo.StereoObjectLifter import _filter_mask_to_target
+
+    mask = np.zeros((100, 160), dtype=bool)
+    mask[60:80, 30:50] = True     # real object
+    mask[10:40, 110:150] = True   # larger background false positive
+    uv = np.array([[35.0, 65.0], [45.0, 75.0]])
+    filtered = _filter_mask_to_target(mask, uv)
+    assert filtered[70, 40]
+    assert not filtered[25, 130]
+    assert int(filtered.sum()) == 20 * 20
+
+
 def test_compilation_and_datasetgen_object_schema(tmp_path, monkeypatch):
     from utils.utils_io import load_cfg_dynamic_task
     from preprocess.DatasetGen import DatasetGen

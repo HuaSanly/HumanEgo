@@ -19,6 +19,35 @@ def _mask_at(source):
     return read_image(path, cv2.IMREAD_GRAYSCALE) > 0 if path.is_file() else None
 
 
+def _filter_mask_to_target(mask, anchor_uv):
+    """Keep only the connected component matching the tracked object's 2D keypoints."""
+    if mask is None or not mask.any() or anchor_uv is None:
+        return mask
+    uv = np.asarray(anchor_uv, dtype=float).reshape(-1, 2)
+    uv = uv[np.isfinite(uv).all(axis=1)]
+    if not len(uv):
+        return mask
+    num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    if num <= 2:
+        return mask
+    h, w = mask.shape
+    hits = np.zeros(num, dtype=int)
+    for x, y in np.rint(uv).astype(int):
+        x0, x1 = max(0, x - 4), min(w, x + 5)
+        y0, y1 = max(0, y - 4), min(h, y + 5)
+        if x0 < x1 and y0 < y1:
+            patch_labels = labels[y0:y1, x0:x1]
+            for lbl in np.unique(patch_labels[patch_labels > 0]):
+                hits[lbl] += 1
+    if hits.max() > 0:
+        best = int(np.argmax(hits))
+    else:
+        center = np.median(uv, axis=0)
+        dists = np.linalg.norm(centroids[1:] - center, axis=1)
+        best = int(np.argmin(dists)) + 1
+    return labels == best
+
+
 def _mad_keep(distance, k, min_tol):
     median = np.median(distance)
     mad = np.median(np.abs(distance - median))
@@ -139,16 +168,26 @@ class StereoObjectLifterEngine:
         inner = int(cfg.get("support_ring_inner_px", 17))
         if not outer > inner > 0:
             raise ValueError("Support ring needs outer kernel larger than inner kernel")
+        ys_m, xs_m = np.nonzero(mask)
+        if not len(ys_m):
+            return None
+        h, w = mask.shape
+        pad = outer // 2 + 2
+        y0, y1 = max(0, int(ys_m.min()) - pad), min(h, int(ys_m.max()) + pad + 1)
+        x0, x1 = max(0, int(xs_m.min()) - pad), min(w, int(xs_m.max()) + pad + 1)
+        roi_mask = mask[y0:y1, x0:x1]
         outer_mask, inner_mask = [
-            cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))).astype(bool)
+            cv2.dilate(roi_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))).astype(bool)
             for k in (outer, inner)
         ]
-        ring = outer_mask & ~inner_mask & (depth_m >= cfg["min_valid_depth_m"]) & (depth_m <= cfg["max_depth_m"])
+        roi_depth = depth_m[y0:y1, x0:x1]
+        ring = outer_mask & ~inner_mask & (roi_depth >= cfg["min_valid_depth_m"]) & (roi_depth <= cfg["max_depth_m"])
         if exclude_mask is not None:
-            ring &= ~np.asarray(exclude_mask, dtype=bool)
-        y, x = np.nonzero(ring)
-        if len(y) < 50:
+            ring &= ~np.asarray(exclude_mask[y0:y1, x0:x1], dtype=bool)
+        ry, rx = np.nonzero(ring)
+        if len(ry) < 50:
             return None
+        y, x = ry + y0, rx + x0
         if len(y) > 2000:
             sample = np.linspace(0, len(y) - 1, 2000, dtype=int)
             y, x = y[sample], x[sample]
@@ -276,13 +315,29 @@ class StereoObjectLifterManager:
                     exclude |= other_mask
         return exclude
 
-    def _support_normal(self, engine, key, ref, frames, images, masks, depths, poses, Ks, w2c0):
+    @staticmethod
+    def _frame_anchor_uv(frame_idx, tracks, visibility, center_world, poses, Ks):
+        if tracks is not None and visibility is not None:
+            vis = np.asarray(visibility[frame_idx]).reshape(-1) > 0
+            if np.any(vis):
+                return np.asarray(tracks[frame_idx], dtype=float)[vis]
+        if center_world is not None:
+            cam_pt = transform_points(np.linalg.inv(poses[frame_idx]), np.asarray(center_world, dtype=float))
+            if cam_pt[2] > 1e-3:
+                return project(cam_pt, Ks[frame_idx])[None, :]
+        return None
+
+    def _support_normal(self, engine, key, ref, frames, images, masks, depths, poses, Ks, w2c0,
+                        tracks=None, visibility=None, center_world=None):
         available = [row["window_idx"] for row in frames]
         sampled = np.linspace(0, len(available) - 1, min(len(available), 5), dtype=int)
         indices = sorted({ref, *(available[i] for i in sampled)})
         estimates, normals = [], []
         for i in indices:
-            mask = _mask_at(masks[i])
+            mask = _filter_mask_to_target(
+                _mask_at(masks[i]),
+                self._frame_anchor_uv(i, tracks, visibility, center_world, poses, Ks),
+            )
             if mask is None or not mask.any():
                 continue
             plane = engine.fit_support_plane_from_ring(
@@ -291,17 +346,22 @@ class StereoObjectLifterManager:
             if plane is None:
                 continue
             normal = (w2c0 @ poses[i])[:3, :3] @ plane["support_normal_cam"]
-            if normals and normal @ normals[0] < 0:
-                normal = -normal
             normals.append(normal)
             estimates.append({"window_idx": i, **plane})
         if not normals:
             return None, None
-        normal = np.median(normals, axis=0)
+        residuals = np.array([e["plane_residual_m"] for e in estimates], dtype=float)
+        best_idx = int(np.argmin(residuals))
+        ref_normal = normals[best_idx]
+        aligned = np.array([-n if n @ ref_normal < 0 else n for n in normals], dtype=float)
+        keep = residuals <= max(0.002, 2.5 * float(residuals[best_idx]))
+        selected = aligned[keep] if np.any(keep) else aligned
+        normal = np.median(selected, axis=0)
         normal /= np.linalg.norm(normal)
         return normal, {"support_normal_cam0": normal.tolist(), "estimates": estimates}
 
-    def _dense_cloud(self, engine, ref, masks, depths, poses, Ks, w2c0):
+    def _dense_cloud(self, engine, ref, masks, depths, poses, Ks, w2c0,
+                     tracks=None, visibility=None, center_world=None):
         cfg = self.cfg
         frame_count = min(len(masks), max(1, int(cfg.get("dense_cloud_frames", 5))))
         indices = np.linspace(0, len(masks) - 1, frame_count, dtype=int)
@@ -310,7 +370,10 @@ class StereoObjectLifterManager:
 
         clouds = []
         for i in indices:
-            mask = _mask_at(masks[i])
+            mask = _filter_mask_to_target(
+                _mask_at(masks[i]),
+                self._frame_anchor_uv(i, tracks, visibility, center_world, poses, Ks),
+            )
             if mask is None or not mask.any():
                 continue
             points = engine.extract_dense_object_cloud(
@@ -379,14 +442,22 @@ class StereoObjectLifterManager:
                     raise ValueError(f"No visible keypoints available for the VLM crop of {key}")
                 crop = get_crop_from_2d_kpts(image, uv)
 
+            center_world = points_w.mean(axis=0)
             if method != "vlm" and (cfg.get("use_support_plane_normal", False) or method == "support_plane_dense"):
                 normal_c0, info["support_plane"] = self._support_normal(
                     engine, key, ref, info["frame_centers"], images, masks, depths, poses, Ks, w2c0,
+                    tracks=tracks, visibility=visibility, center_world=center_world,
                 )
             if method == "support_plane_dense":
-                dense_c0 = self._dense_cloud(engine, ref, masks, depths, poses, Ks, w2c0)
+                dense_c0 = self._dense_cloud(
+                    engine, ref, masks, depths, poses, Ks, w2c0,
+                    tracks=tracks, visibility=visibility, center_world=center_world,
+                )
             if cfg.get("use_volumetric_center", False):
-                mask = _mask_at(masks[ref])
+                mask = _filter_mask_to_target(
+                    _mask_at(masks[ref]),
+                    self._frame_anchor_uv(ref, tracks, visibility, center_world, poses, Ks),
+                )
                 if mask is not None and mask.any():
                     points_ref = transform_points(np.linalg.inv(poses[ref]), points_w)
                     center, volume = engine.estimate_volumetric_center(

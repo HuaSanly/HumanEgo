@@ -11,7 +11,9 @@ import pytest
 import yaml
 from scipy.spatial.transform import Rotation
 
+from preprocess_stereo import PoseEstimationInput, estimate_pose, list_pose_methods, register_pose_method, resolve_pose_method
 from preprocess_stereo._common import project, transform_points, unproject, write_json
+from preprocess_stereo.pose_estimators import get_pose_estimator, unregister_pose_method
 from preprocess_stereo.StereoDepth import SGBMStereoMatcher, decode_depth_mm, encode_depth_mm
 from preprocess_stereo.StereoHaMeRHands import StereoHandSolver
 from preprocess_stereo.StereoObjectLifter import StereoObjectLifterEngine, StereoObjectLifterManager
@@ -196,8 +198,9 @@ def test_hand_sequence_scale_stereo_fit_right_eye_and_fov_fallback():
     assert stats["status"] == "calibrated"
     assert abs(scale / scale_gt - 1) < 0.02
     right_uv = project(transform_points(rig.T_left_to_right, truth), rig.k_right)
-    joints, diagnostics = solver.solve_frame_pose(**observation, scale=scale, cfg=cfg,
-                                                  right_obs=right_uv, rig=rig)
+    joints, diagnostics = solver.solve_frame_pose(
+        mano, uv, z, valid, rig.k_left, scale, cfg, right_obs=right_uv, rig=rig,
+    )
     assert diagnostics["mode"] == "stereo_depth_plus_right"
     assert diagnostics["num_depth_joints"] < valid.sum()
     assert np.max(np.linalg.norm(joints - truth, axis=1)) < 0.005
@@ -285,6 +288,176 @@ def test_static_camera_lifting_and_optional_pose_enhancements():
     np.testing.assert_allclose(info["center_offset_cam_m"], volume - pose[:3, 3])
 
 
+def test_pose_method_registry():
+    before = list_pose_methods()
+    assert set(before) == {"pca1", "pca1_fixed", "pca2", "vlm", "support_plane_dense"}
+    assert resolve_pose_method(" PCA2 ", "obj1") == "pca2"
+    cfg = {"obj2": "PCA1_FIXED", "default": " VLM "}
+    assert resolve_pose_method(cfg, "obj2") == "pca1_fixed"
+    assert resolve_pose_method(cfg, "obj1") == "vlm"
+    assert resolve_pose_method({}, "obj1") == "support_plane_dense"
+    assert resolve_pose_method(None, "obj1", default="pca1") == "pca1"
+
+    def custom(inp):
+        pose = np.eye(4)
+        pose[:3, 3] = inp.points_cam.mean(axis=0)
+        return pose, {"pose_method": "ignored", "custom": True}
+
+    inp = PoseEstimationInput(np.array([[0., 0., 1.], [2., 0., 1.]]))
+    register_pose_method(" Custom ", custom)
+    try:
+        assert get_pose_estimator("CUSTOM") is custom
+        assert "custom" in list_pose_methods()
+        with pytest.raises(ValueError, match="already registered"):
+            register_pose_method("custom", custom)
+        pose, info = estimate_pose(" CUSTOM ", inp)
+        np.testing.assert_allclose(pose[:3, 3], [1, 0, 1])
+        assert info == {"pose_method": "custom", "custom": True}
+
+        reflection = np.diag([-1., 1., 1., 1.])
+        shear = np.eye(4)
+        shear[0, 1] = 1
+        bad_row = np.eye(4)
+        bad_row[3, 0] = 1
+        for invalid in (reflection, shear, bad_row, np.full((4, 4), np.nan), np.eye(3)):
+            register_pose_method("custom", lambda _: (invalid, {}), overwrite=True)
+            with pytest.raises(ValueError, match=r"finite right-handed SE\(3\)"):
+                estimate_pose("custom", inp)
+    finally:
+        unregister_pose_method(" CUSTOM ")
+    assert list_pose_methods() == before
+    with pytest.raises(ValueError, match=r"Unknown.*custom.*Available methods:.*support_plane_dense"):
+        estimate_pose("custom", inp)
+
+
+def _angle_deg(a, b):
+    return np.rad2deg(np.arccos(np.clip(a @ b, -1, 1)))
+
+
+def test_context_normal_across_steep_camera_pitches():
+    world_down = np.array([0., 1., 0.])
+    offsets_world = np.array([[-.03, 0, -.02], [-.03, 0, .02], [.03, 0, -.02], [.03, 0, .02]])
+    center_cam = np.array([0., 0., .8])
+    anchor_cam = center_cam + [.15, 0, 0]
+    for theta in (30, 45, 75, 85, 90, 95, 105):
+        cam_to_world = Rotation.from_euler("x", -theta, degrees=True).as_matrix()
+        inp = PoseEstimationInput(
+            center_cam + offsets_world @ cam_to_world, is_anchor=False, anchor_center_cam=anchor_cam,
+            support_normal_cam=-world_down @ cam_to_world,
+        )
+        for method in ("pca1_fixed", "support_plane_dense"):
+            pose, _ = estimate_pose(method, inp)
+            assert _angle_deg(cam_to_world @ pose[:3, 1], world_down) < 1
+            np.testing.assert_allclose(pose[:3, 0], [1, 0, 0], atol=1e-8)
+        legacy, _ = estimate_pose("pca1", inp)
+        angle = _angle_deg(cam_to_world @ legacy[:3, 1], world_down)
+        if theta < 90:
+            assert angle < 1
+        elif theta > 90:
+            assert angle > 179
+
+
+@pytest.mark.parametrize("normal_axis", ["y", "z"])
+def test_context_heading_across_anchor_centerline(normal_axis):
+    normal = np.array([0., 0., 1.])
+    anchor = np.array([0., 0., .7])
+    offsets = np.array([[-.02, -.02, 0], [-.02, .02, 0], [.02, -.02, 0], [.02, .02, 0]])
+    previous = None
+    for angle in np.linspace(0, np.pi, 13):
+        offset = .15 * np.array([np.cos(angle), np.sin(angle), 0.])
+        pose, info = estimate_pose("support_plane_dense", PoseEstimationInput(
+            anchor + offset + offsets, is_anchor=False, anchor_center_cam=anchor,
+            support_normal_cam=-normal, cfg={"context_normal_axis": normal_axis},
+        ))
+        rotation = pose[:3, :3]
+        assert info["normal_axis"] == normal_axis
+        np.testing.assert_allclose(rotation[:, "xyz".index(normal_axis)], normal)
+        np.testing.assert_allclose(rotation[:, 0], -offset / .15, atol=1e-12)
+        if previous is not None:
+            step = Rotation.from_matrix(previous.T @ rotation).magnitude()
+            assert np.rad2deg(step) == pytest.approx(15.0)
+        previous = rotation
+
+
+@pytest.mark.parametrize("mode", ["pca", "obb"])
+def test_dense_anchor_recovers_tilted_box_heading_and_center(mode):
+    rotation = Rotation.from_euler("xyz", [24, -19, 31], degrees=True).as_matrix()
+    center = np.array([.04, .01, .65])
+    long, wide, normal = rotation.T
+    u, v = np.meshgrid(np.linspace(-.12, .12, 51), np.linspace(-.045, .045, 25))
+    top = center + u.ravel()[:, None] * long + v.ravel()[:, None] * wide
+    side = top[:u.shape[1]] + .025 * normal
+    dense = np.vstack((top, side))
+    # The sparse tracks cover a narrow strip whose longest dimension is the box's short axis.
+    points = center + np.array([[-.01, -.04, 0], [-.01, .04, 0], [.01, -.04, 0], [.01, .04, 0]]) @ rotation.T
+    volume = center + .012 * normal
+    pose, info = estimate_pose("support_plane_dense", PoseEstimationInput(
+        points, dense_points_cam=dense, support_normal_cam=-2 * normal, volumetric_center_cam=volume,
+        cfg={"inplane_heading_mode": mode, "use_volumetric_center": True},
+    ))
+    assert np.linalg.det(pose[:3, :3]) == pytest.approx(1)
+    assert _angle_deg(pose[:3, 2], normal) < .5
+    assert _angle_deg(pose[:3, 0], long) < 2
+    np.testing.assert_allclose(pose[:3, 3], volume)
+    np.testing.assert_allclose(info["center_offset_cam_m"], volume - points.mean(axis=0))
+    assert info["volumetric_center_applied"] and info["support_normal_applied"]
+    assert info["normal_source"] == "support_plane"
+    assert info["normal_axis"] == "z"
+    assert info["inplane_heading_mode"] == mode
+    assert info["inplane_anisotropy"] > .15
+    assert info["dense_point_count"] == len(dense)
+
+
+@pytest.mark.parametrize("dense_kind, source, count", [
+    ("absent", "sparse_pca_fallback", 0),
+    ("line", "sparse_pca_fallback", 20),
+    ("plane", "dense_pca_fallback", 20),
+])
+def test_dense_pose_normal_fallback(dense_kind, source, count):
+    points = np.array([[-.03, -.03, .7], [-.03, .03, .7], [.03, -.03, .7], [.03, .03, .7]])
+    dense = None
+    expected_normal = [0, 0, 1]
+    if dense_kind == "line":
+        dense = np.column_stack((np.linspace(-.02, .02, 20), np.zeros(20), np.full(20, .7)))
+    elif dense_kind == "plane":
+        tilt = Rotation.from_euler("x", 20, degrees=True).as_matrix()
+        dense = np.tile((points - points.mean(axis=0)) @ tilt.T + points.mean(axis=0), (5, 1))
+        expected_normal = tilt[:, 2]
+    if dense is not None:
+        dense = np.vstack((dense, [np.nan, 0, 0]))
+
+    pose, info = estimate_pose("support_plane_dense", PoseEstimationInput(points, dense_points_cam=dense))
+    assert info["normal_source"] == source
+    assert info["dense_point_count"] == count
+    assert not info["support_normal_applied"] and not info["volumetric_center_applied"]
+    np.testing.assert_allclose(pose[:3, 2], expected_normal, atol=1e-8)
+    np.testing.assert_allclose(pose[:3, 3], points.mean(axis=0))
+
+
+def test_dense_cloud_fuses_window_frames_in_cam0(monkeypatch):
+    manager = StereoObjectLifterManager()
+    manager.cfg = _config("StereoObjectLifter")
+    manager.cfg.update(dense_cloud_frames=3, dense_cloud_max_points=10)
+    poses = np.tile(np.eye(4), (7, 1, 1))
+    poses[:, :3, :3] = Rotation.from_euler("y", np.arange(7)[:, None] * 8, degrees=True).as_matrix()
+    poses[:, 0, 3] = .1 + np.arange(7) * .02
+    w2c0 = np.linalg.inv(poses[0])
+    samples = np.column_stack((np.linspace(-.025, .025, 8), np.zeros(8), np.full(8, .7)))
+    visited = []
+
+    def extract(frame, *_):
+        visited.append(frame)
+        cam0_points = np.vstack((samples + [0, .001 * frame, 0], [.5, .5, 1.]))
+        return transform_points(np.linalg.inv(w2c0 @ poses[frame]), cam0_points)
+
+    monkeypatch.setattr("preprocess_stereo.StereoObjectLifter.read_depth", lambda frame: frame)
+    engine = SimpleNamespace(extract_dense_object_cloud=extract)
+    cloud = manager._dense_cloud(engine, 1, [np.ones((3, 3))] * 7, range(7), poses, [np.eye(3)] * 7, w2c0)
+    assert len(visited) == 3 and 1 in visited and 6 in visited
+    expected = np.concatenate([samples + [0, .001 * frame, 0] for frame in visited])
+    np.testing.assert_allclose(cloud, expected[np.linspace(0, len(expected) - 1, 10, dtype=int)], atol=1e-12)
+
+
 def test_compilation_and_datasetgen_object_schema(tmp_path, monkeypatch):
     from utils.utils_io import load_cfg_dynamic_task
     from preprocess.DatasetGen import DatasetGen
@@ -295,7 +468,7 @@ def test_compilation_and_datasetgen_object_schema(tmp_path, monkeypatch):
     path = CONFIG_ROOT / "PreprocessStereo.yaml"
     cfg = load_cfg_dynamic_task(str(path), str(tmp_path), "pick_cube")
     assert cfg.AriaHands.hand_selection == "right"
-    assert cfg.StereoObjectLifter.pose_method.obj2 == "pca1"
+    assert cfg.StereoObjectLifter.pose_method.obj2 == "support_plane_dense"
     assert "obj2" in cfg.DINOSAM.dinosam_prompt
     assert cfg.StereoDepth.backend == "foundation_stereo"
     for name in CONFIGS:
@@ -328,6 +501,10 @@ def test_compilation_and_datasetgen_object_schema(tmp_path, monkeypatch):
                {"obj1": {"tracks": [uv.tolist()] * 4, "visibility": [[True] * len(uv)] * 4}})
     manager = StereoObjectLifterManager()
     manager.process(volumes[-1], cfg.StereoObjectLifter_path, len(volumes) - 1, volumes, tmp_path)
+    pose_info = manager.result["objects"]["obj1"]["info"]
+    assert pose_info["pose_method"] == "support_plane_dense"
+    assert pose_info["normal_source"] == "support_plane"
+    assert pose_info["dense_point_count"] == cfg.StereoObjectLifter.dense_cloud_max_points
     assert (prep / "camtriangulator_vis.ply").stat().st_size > 0
     assert (prep / "camtriangulator_vis.png").stat().st_size > 0
     dataset = DatasetGen(str(tmp_path), cfg.DatasetGen_path)

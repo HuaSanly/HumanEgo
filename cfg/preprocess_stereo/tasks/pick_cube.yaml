@@ -13,6 +13,6 @@ DINOSAM:
 
 StereoObjectLifter:
   pose_method:
-    obj1: "pca1"
-    obj2: "pca1"
-    default: "pca1"
+    obj1: "support_plane_dense"
+    obj2: "support_plane_dense"
+    default: "support_plane_dense"

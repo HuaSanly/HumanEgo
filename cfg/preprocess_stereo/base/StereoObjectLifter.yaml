@@ -10,11 +10,18 @@ enable_joint_ba: true
 ba_f_scale_px: 3.0
 ba_depth_weight: 80.0
 
+# Method name or per-object map with a default. Built-ins: support_plane_dense, pca1, pca1_fixed, pca2, vlm.
 pose_method:
-  obj1: "pca1"
-  default: "pca1"
-pca_aniso_thresh: 0.08
+  obj1: "support_plane_dense"
+  default: "support_plane_dense"
+inplane_heading_mode: "pca"  # pca or obb
+pca_aniso_thresh: 0.15
+obb_aniso_thresh: 0.12
+dense_cloud_frames: 5
+dense_cloud_max_points: 4000
+context_normal_axis: "y"  # y or z
 
+# Optional support-normal override for legacy PCA methods; support_plane_dense always fits it.
 use_support_plane_normal: false
 use_volumetric_center: false
 support_ring_outer_px: 61

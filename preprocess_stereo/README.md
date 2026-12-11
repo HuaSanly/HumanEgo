@@ -80,7 +80,11 @@ data/<task>/
 | `grasp_contact` | 连续训练帧发生抓取时，手中点到最近非锚点物体中心的距离。 |
 | `head_offset_rotation_drift` | 静态锚点在头部转动较大的帧中的漂移、相关系数和拟合残差。拟合仅诊断，输入偏移由 CLI 指定。 |
 
-`StereoObjectLifter.yaml` enables support-plane orientation and volumetric centers independently. Both default to off, preserving the default surface-point center. `StereoHands.yaml` can enable right-eye hand reprojection and set the grasp mode. The pipeline uses fixed sequence scale for frames with insufficient stereo hand observations.
+`StereoObjectLifter.yaml` accepts a single `pose_method` or a per-object map with a `default` entry. The default `support_plane_dense` fits the tabletop around the object mask and fuses dense stereo points across the object window. It estimates the anchor's in-plane heading with PCA or a minimum-area rectangle and points each context object's X axis toward the anchor. The fitted normal defines anchor Z and, by default, context Y. If the tabletop fit fails, it estimates the normal from dense or tracked points. Translation uses the tracked surface center by default and can use a volumetric center with `use_volumetric_center`.
+
+Built-in alternatives are `pca1`, `pca1_fixed`, `pca2`, and `vlm`. Use `register_pose_method(name, estimator)` from `preprocess_stereo.pose_estimators` to add an estimator that accepts `PoseEstimationInput` and returns an object-to-camera transform and diagnostics.
+
+`StereoHands.yaml` can enable right-eye hand reprojection and set the grasp mode. The pipeline uses fixed sequence scale for frames with insufficient stereo hand observations.
 
 ## 训练 / Training
 

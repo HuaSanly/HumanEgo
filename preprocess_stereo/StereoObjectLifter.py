@@ -8,6 +8,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from ._common import project, read_image, read_json, transform_points, unproject, write_image, write_json
+from .pose_estimators import PoseEstimationInput, estimate_pose, resolve_pose_method
 from .StereoDepth import read_depth
 
 
@@ -233,49 +234,17 @@ class StereoObjectLifterEngine:
 
     @staticmethod
     def estimate_object_pose(pts_c0, is_anchor, anchor_center_cam, pose_method, crop_img,
-                             support_normal=None, volumetric_center=None, cfg=None):
-        from preprocess.OrientAnything import estimate_frame_pca1, estimate_frame_pca2, estimate_frame_vlm
-
-        cfg = {} if cfg is None else cfg
-        points = np.asarray(pts_c0)
-        method = pose_method.lower()
-        if method == "vlm":
-            transform, info = estimate_frame_vlm(crop_img, points.mean(axis=0), is_anchor, anchor_center_cam)
-        elif method in ("pca1", "pca2"):
-            estimator = estimate_frame_pca1 if method == "pca1" else estimate_frame_pca2
-            transform, info = estimator(points, is_anchor, anchor_center_cam)
-        else:
-            raise ValueError(f"Unknown stereo object pose method: {method}")
-
-        if method != "vlm" and cfg.get("use_support_plane_normal", False) and support_normal is not None:
-            y = np.array(support_normal, dtype=float, copy=True)
-            if y.shape == (3,) and np.isfinite(y).all() and np.linalg.norm(y) > 1e-6:
-                y /= np.linalg.norm(y)
-                # Orient Y consistently with camera down, falling back to the PCA Y sign.
-                dot = y[1] if abs(y[1]) > 1e-3 else y @ transform[:3, 1]
-                y *= -1 if dot < 0 else 1
-                heading = transform[:3, 0]
-                if is_anchor:
-                    eig = np.linalg.eigvalsh(np.cov(points.T))
-                    anisotropy = (eig[-1] - eig[-2]) / max(eig[-1], 1e-12)
-                    if anisotropy < cfg.get("pca_aniso_thresh", 0.08):
-                        heading = np.array([1., 0., 0.])
-                else:
-                    heading = anchor_center_cam - points.mean(axis=0)
-                x = heading - y * (y @ heading)
-                if np.linalg.norm(x) <= 1e-6:
-                    heading = np.eye(3)[np.argmin(np.abs(y))]
-                    x = heading - y * (y @ heading)
-                x /= np.linalg.norm(x)
-                transform[:3, :3] = np.column_stack((x, y, np.cross(x, y)))
-                info["support_normal_applied"] = True
-        if cfg.get("use_volumetric_center", False) and volumetric_center is not None:
-            center = np.asarray(volumetric_center, dtype=float)
-            if center.shape == (3,) and np.isfinite(center).all():
-                info["center_offset_cam_m"] = (center - transform[:3, 3]).tolist()
-                transform[:3, 3] = center
-        info["pose_method"] = method
-        return transform, info
+                             support_normal=None, volumetric_center=None, cfg=None, dense_points_cam=None):
+        return estimate_pose(pose_method, PoseEstimationInput(
+            points_cam=np.asarray(pts_c0),
+            is_anchor=is_anchor,
+            anchor_center_cam=anchor_center_cam,
+            dense_points_cam=dense_points_cam,
+            support_normal_cam=support_normal,
+            volumetric_center_cam=volumetric_center,
+            crop_img=crop_img,
+            cfg={} if cfg is None else cfg,
+        ))
 
 
 class StereoObjectLifterManager:
@@ -332,9 +301,36 @@ class StereoObjectLifterManager:
         normal /= np.linalg.norm(normal)
         return normal, {"support_normal_cam0": normal.tolist(), "estimates": estimates}
 
-    def _lift(self, session, images):
-        from preprocess.OrientAnything import get_crop_from_2d_kpts
+    def _dense_cloud(self, engine, ref, masks, depths, poses, Ks, w2c0):
+        cfg = self.cfg
+        frame_count = min(len(masks), max(1, int(cfg.get("dense_cloud_frames", 5))))
+        indices = np.linspace(0, len(masks) - 1, frame_count, dtype=int)
+        if ref not in indices:
+            indices[np.argmin(np.abs(indices - ref))] = ref
 
+        clouds = []
+        for i in indices:
+            mask = _mask_at(masks[i])
+            if mask is None or not mask.any():
+                continue
+            points = engine.extract_dense_object_cloud(
+                read_depth(depths[i]), mask, Ks[i], cfg["min_valid_depth_m"], cfg["max_depth_m"],
+                cfg["mad_outlier_k"], cfg["mad_min_tol_m"],
+            )
+            if len(points):
+                clouds.append(transform_points(w2c0 @ poses[i], points))
+        if not clouds:
+            return np.empty((0, 3))
+
+        cloud = np.concatenate(clouds)
+        distance = np.linalg.norm(cloud - np.median(cloud, axis=0), axis=1)
+        cloud = cloud[_mad_keep(distance, cfg["mad_outlier_k"], cfg["mad_min_tol_m"])]
+        max_points = int(cfg.get("dense_cloud_max_points", 4000))
+        if len(cloud) > max_points:
+            cloud = cloud[np.linspace(0, len(cloud) - 1, max_points, dtype=int)]
+        return cloud
+
+    def _lift(self, session, images):
         if not images:
             raise ValueError("Object lifting needs a non-empty object-centric window")
         cfg = self.cfg
@@ -367,14 +363,15 @@ class StereoObjectLifterManager:
             info["frame_centers"] = [
                 {**row, "idx": camera[row["window_idx"]]["idx"]} for row in info["frame_centers"]
             ]
-            options = cfg.pose_method
-            method = options.get(key, options.get("default", "pca1")) if hasattr(options, "get") else options
+            method = resolve_pose_method(cfg.get("pose_method"), key)
             is_anchor = key == keys[0]
             # Prefer the lifting frame with most observed track points for local geometry and VLM crops.
             ref = max(info["frame_centers"], key=lambda row: row["points_used"], default={"window_idx": 0})["window_idx"]
-            crop, normal_c0, volume_c0 = None, None, None
+            crop, normal_c0, volume_c0, dense_c0 = None, None, None, None
             ref_to_c0 = w2c0 @ poses[ref]
-            if method.lower() == "vlm":
+            if method == "vlm":
+                from preprocess.OrientAnything import get_crop_from_2d_kpts
+
                 # get_crop_from_2d_kpts expects BGR (OpenCV) and converts to RGB internally.
                 image = read_image(images[ref])
                 uv = tracks[ref][visibility[ref].reshape(-1) > 0]
@@ -382,11 +379,13 @@ class StereoObjectLifterManager:
                     raise ValueError(f"No visible keypoints available for the VLM crop of {key}")
                 crop = get_crop_from_2d_kpts(image, uv)
 
-            if cfg.use_support_plane_normal and method.lower() != "vlm":
+            if method != "vlm" and (cfg.get("use_support_plane_normal", False) or method == "support_plane_dense"):
                 normal_c0, info["support_plane"] = self._support_normal(
                     engine, key, ref, info["frame_centers"], images, masks, depths, poses, Ks, w2c0,
                 )
-            if cfg.use_volumetric_center:
+            if method == "support_plane_dense":
+                dense_c0 = self._dense_cloud(engine, ref, masks, depths, poses, Ks, w2c0)
+            if cfg.get("use_volumetric_center", False):
                 mask = _mask_at(masks[ref])
                 if mask is not None and mask.any():
                     points_ref = transform_points(np.linalg.inv(poses[ref]), points_w)
@@ -396,7 +395,7 @@ class StereoObjectLifterManager:
                     )
                     volume_c0 = transform_points(ref_to_c0, center)
                     info["volumetric_center"] = volume
-            if method.lower() == "vlm":
+            if method == "vlm":
                 # VLM angles are expressed in the camera that captured the crop.
                 c0_to_ref = np.linalg.inv(ref_to_c0)
                 anchor_ref = None if is_anchor else transform_points(c0_to_ref, anchor_center)
@@ -411,6 +410,7 @@ class StereoObjectLifterManager:
             else:
                 pose, pose_info = engine.estimate_object_pose(
                     points_c0, is_anchor, anchor_center, method, crop, normal_c0, volume_c0, cfg,
+                    dense_points_cam=dense_c0,
                 )
             if is_anchor:
                 anchor_center = pose[:3, 3].copy()

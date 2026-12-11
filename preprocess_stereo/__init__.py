@@ -5,6 +5,8 @@ from importlib import import_module
 __all__ = [
     "StereoDepthGenerator", "StereoHandSolver", "StereoHaMeRHandsGenerator",
     "StereoObjectLifterEngine", "generate_stereo_qa_report",
+    "PoseEstimationInput", "estimate_pose", "list_pose_methods", "register_pose_method",
+    "resolve_pose_method",
 ]
 
 _MODULES = {
@@ -13,6 +15,11 @@ _MODULES = {
     "StereoHaMeRHandsGenerator": "StereoHaMeRHands",
     "StereoObjectLifterEngine": "StereoObjectLifter",
     "generate_stereo_qa_report": "StereoQA",
+    "PoseEstimationInput": "pose_estimators",
+    "estimate_pose": "pose_estimators",
+    "list_pose_methods": "pose_estimators",
+    "register_pose_method": "pose_estimators",
+    "resolve_pose_method": "pose_estimators",
 }
 
 

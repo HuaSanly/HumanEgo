@@ -14,7 +14,7 @@ ba_depth_weight: 80.0
 pose_method:
   obj1: "support_plane_dense"
   default: "support_plane_dense"
-inplane_heading_mode: "pca"  # pca or obb
+inplane_heading_mode: "obb"  # obb or pca
 pca_aniso_thresh: 0.15
 obb_aniso_thresh: 0.12
 dense_cloud_frames: 5

@@ -22,6 +22,16 @@ perception:
   # Stationary unheld objects; release triggers obj2 relocalization.
   object_update_mode: events
   object_ttl_s: 1.0
+  # Pluggable object pose estimator: support_plane_dense, pca1, pca1_fixed, pca2, vlm,
+  # or a per-object mapping with an optional default entry.
+  pose_method: support_plane_dense
+  pose_estimation:
+    inplane_heading_mode: obb  # obb or pca
+    pca_aniso_thresh: 0.15
+    obb_aniso_thresh: 0.12
+    context_normal_axis: y  # y or z
+    use_volumetric_center: false
+    dense_cloud_max_points: 4000
   stereo:
     depth_range_m:
     - 0.15

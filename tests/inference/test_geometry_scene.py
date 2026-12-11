@@ -304,8 +304,9 @@ def test_locate_adds_volume_center_without_changing_policy_geometry():
     np.testing.assert_array_equal(
         estimate.call_args.kwargs["exclude_mask"], mask | other_mask | arms
     )
-    np.testing.assert_array_equal(obj.T_in_cam, baseline.T_in_cam)
-    np.testing.assert_array_equal(obj.kpts_local, baseline.kpts_local)
+    np.testing.assert_array_equal(obj.T_in_cam[:3, 3], baseline.T_in_cam[:3, 3])
+    np.testing.assert_allclose(obj.T_in_cam, baseline.T_in_cam, atol=1e-5)
+    np.testing.assert_allclose(obj.kpts_local, baseline.kpts_local, atol=1e-5)
     assert obj.grasp_center_info["method"] == "local_support_half_top"
     assert obj.grasp_center_local.shape == (3,)
     assert obj.grasp_center_local.dtype == np.float32
@@ -876,3 +877,94 @@ def test_load_kernel_local_first_prefers_cached_kernel(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError):
         _load_kernel_local_first("kernels-community/deformable-detr", revision="abc")
     kernels_mod.get_kernel.assert_not_called()
+
+
+def test_inference_pose_method_config_validation_and_task_override(tmp_path):
+    cfg = load_config(ROOT / "cfg/inference/params.yaml")
+    assert cfg.perception["pose_method"] == "support_plane_dense"
+    assert cfg.perception["pose_estimation"]["inplane_heading_mode"] == "obb"
+    assert cfg.perception["pose_estimation"]["use_volumetric_center"] is False
+
+    import yaml
+
+    params = yaml.safe_load((ROOT / "cfg/inference/params.yaml").read_text(encoding="utf-8"))
+    params["perception"]["pose_method"] = {"obj1": "pca1", "default": "support_plane_dense"}
+    params["perception"]["pose_estimation"]["inplane_heading_mode"] = "pca"
+    params["camera"]["intrinsics_path"] = str((ROOT / "cfg/inference/intrinsics.yaml").resolve())
+    params["camera"]["extrinsics_path"] = str((ROOT / "cfg/inference/extrinsics.yaml").resolve())
+    params["tasks_dir"] = str((ROOT / "cfg/inference/tasks").resolve())
+    custom = tmp_path / "params.yaml"
+    custom.write_text(yaml.safe_dump(params), encoding="utf-8")
+    loaded = load_config(custom)
+    assert loaded.perception["pose_method"] == {
+        "obj1": "pca1",
+        "default": "support_plane_dense",
+    }
+    assert loaded.perception["pose_estimation"]["inplane_heading_mode"] == "pca"
+
+    params["perception"]["pose_method"] = "nonexistent_method"
+    custom.write_text(yaml.safe_dump(params), encoding="utf-8")
+    with pytest.raises(ValueError, match="perception.pose_method"):
+        load_config(custom)
+
+
+def test_inference_support_plane_dense_obb_matches_stereo_lifter_and_supports_custom():
+    from unittest.mock import Mock
+    from preprocess_stereo.StereoObjectLifter import StereoObjectLifterEngine
+    from utils.pose_estimators import register_pose_method, unregister_pose_method
+
+    cfg = config()
+    cfg.perception["pose_method"] = "support_plane_dense"
+    cfg.perception["pose_estimation"]["inplane_heading_mode"] = "obb"
+    p = Perception(cfg, segmentation=Mock(), inpainter=object())
+    depth, mask, surface_points, normal, _ = tilted_cube_depth(p.stereo, 0.034)
+    p._last_depth = depth
+    p.masks = {"obj1": mask, "obj2": np.zeros_like(mask)}
+
+    # Place a context object next to obj1 on the same tilted tabletop.
+    obj2_pts = surface_points + np.array([0.12, 0.0, 0.0])
+    located = p._locate({"obj1": surface_points, "obj2": obj2_pts})
+    assert set(located) == {"obj1", "obj2"}
+    assert p.diagnostics["pose_methods"] == {
+        "obj1": "support_plane_dense",
+        "obj2": "support_plane_dense",
+    }
+
+    dense1 = p.stereo.dense_points_from_mask(depth, mask)
+    lifter_T1, _ = StereoObjectLifterEngine.estimate_object_pose(
+        surface_points,
+        True,
+        None,
+        "support_plane_dense",
+        None,
+        support_normal=normal,
+        cfg=cfg.perception["pose_estimation"],
+        dense_points_cam=dense1,
+    )
+    lifter_T2, _ = StereoObjectLifterEngine.estimate_object_pose(
+        obj2_pts,
+        False,
+        lifter_T1[:3, 3],
+        "support_plane_dense",
+        None,
+        support_normal=None,
+        cfg=cfg.perception["pose_estimation"],
+        dense_points_cam=None,
+    )
+    np.testing.assert_allclose(located["obj1"].T_in_cam, lifter_T1, atol=1e-5)
+    np.testing.assert_allclose(located["obj2"].T_in_cam, lifter_T2, atol=1e-5)
+
+    # Pluggable custom estimator works identically in Perception._locate.
+    def custom_identity(inp):
+        T = np.eye(4)
+        T[:3, 3] = inp.points_cam.mean(axis=0)
+        return T, {"method": "custom_test"}
+
+    register_pose_method("custom_infer_test", custom_identity)
+    try:
+        cfg.perception["pose_method"] = "custom_infer_test"
+        custom_out = p._locate({"obj1": surface_points})
+        np.testing.assert_allclose(custom_out["obj1"].T_in_cam[:3, :3], np.eye(3), atol=1e-6)
+        assert p.diagnostics["pose_methods"]["obj1"] == "custom_infer_test"
+    finally:
+        unregister_pose_method("custom_infer_test")

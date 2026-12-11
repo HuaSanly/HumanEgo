@@ -58,6 +58,7 @@ def _read_task(path: Path, name: str) -> dict[str, Any]:
     optional = {
         "name", "description", "object_colors", "grasp_assist", "placement_clearance",
         "noise_seed", "noise_path", "split_key", "shared_context", "split_x_ratio",
+        "pose_method", "pose_estimation",
     }
     missing = required - task.keys()
     if missing:
@@ -71,7 +72,10 @@ def _read_task(path: Path, name: str) -> dict[str, Any]:
         )
     if "name" in task and task["name"] != name:
         raise ValueError(f"{path}: task name {task['name']!r} must match {name!r}")
-    for key in ("object_prompts", "object_colors", "grasp_assist", "placement_clearance"):
+    for key in (
+        "object_prompts", "object_colors", "grasp_assist",
+        "placement_clearance", "pose_estimation",
+    ):
         if key in task and not isinstance(task[key], dict):
             raise ValueError(f"{path}: {key} must be a mapping")
     return task
@@ -185,6 +189,82 @@ def _validate_grasp_assist(settings, prompts, section):
     return settings
 
 
+def _validate_pose_settings(
+    perception: dict[str, Any], prompts: dict[str, str]
+) -> None:
+    from utils.pose_estimators import list_pose_methods
+
+    available = set(list_pose_methods())
+    pose_method = perception.get("pose_method", "support_plane_dense")
+    if isinstance(pose_method, str):
+        normalized = pose_method.strip().lower()
+        if normalized not in available:
+            raise ValueError(
+                f"perception.pose_method {pose_method!r} is unknown; "
+                f"available: {', '.join(sorted(available))}"
+            )
+        perception["pose_method"] = normalized
+    elif isinstance(pose_method, dict) and pose_method:
+        valid_keys = set(prompts) | {"default"}
+        unknown_keys = set(pose_method) - valid_keys
+        if unknown_keys:
+            raise ValueError(
+                "perception.pose_method has unknown object keys: "
+                + ", ".join(sorted(map(str, unknown_keys)))
+            )
+        normalized_map = {}
+        for key, value in pose_method.items():
+            if not isinstance(value, str) or value.strip().lower() not in available:
+                raise ValueError(
+                    f"perception.pose_method.{key} {value!r} is unknown; "
+                    f"available: {', '.join(sorted(available))}"
+                )
+            normalized_map[key] = value.strip().lower()
+        perception["pose_method"] = normalized_map
+    else:
+        raise ValueError(
+            "perception.pose_method must be a method name or a non-empty per-object mapping"
+        )
+
+    defaults = {
+        "inplane_heading_mode": "obb",
+        "pca_aniso_thresh": 0.15,
+        "obb_aniso_thresh": 0.12,
+        "context_normal_axis": "y",
+        "use_volumetric_center": False,
+        "dense_cloud_max_points": 4000,
+    }
+    pose_est = perception.get("pose_estimation", {})
+    if not isinstance(pose_est, dict):
+        raise ValueError("perception.pose_estimation must be a mapping")
+    unknown_est = pose_est.keys() - defaults.keys()
+    if unknown_est:
+        raise ValueError(
+            "perception.pose_estimation has unknown settings: "
+            + ", ".join(sorted(map(str, unknown_est)))
+        )
+    merged = defaults | pose_est
+    mode = merged["inplane_heading_mode"]
+    if not isinstance(mode, str) or mode.strip().lower() not in ("obb", "pca"):
+        raise ValueError("perception.pose_estimation.inplane_heading_mode must be 'obb' or 'pca'")
+    merged["inplane_heading_mode"] = mode.strip().lower()
+    axis = merged["context_normal_axis"]
+    if not isinstance(axis, str) or axis.strip().lower() not in ("y", "z"):
+        raise ValueError("perception.pose_estimation.context_normal_axis must be 'y' or 'z'")
+    merged["context_normal_axis"] = axis.strip().lower()
+    for name in ("pca_aniso_thresh", "obb_aniso_thresh"):
+        val = merged[name]
+        if not _is_finite_number(val) or not 0 <= val < 1:
+            raise ValueError(f"perception.pose_estimation.{name} must be in [0, 1)")
+        merged[name] = float(val)
+    if type(merged["use_volumetric_center"]) is not bool:
+        raise ValueError("perception.pose_estimation.use_volumetric_center must be a boolean")
+    max_pts = merged["dense_cloud_max_points"]
+    if type(max_pts) is not int or max_pts < 16:
+        raise ValueError("perception.pose_estimation.dense_cloud_max_points must be an integer >= 16")
+    perception["pose_estimation"] = merged
+
+
 def _placement_clearance_arms(settings, section):
     if not isinstance(settings, dict):
         raise ValueError(f"{section} must be a mapping")
@@ -293,9 +373,14 @@ def load_config(
         ckpt_source = task_source
         perception["anchor_key"] = task_cfg["anchor_key"]
         perception["object_prompts"] = dict(task_cfg["object_prompts"])
-        for key in ("split_key", "shared_context", "split_x_ratio"):
+        for key in ("split_key", "shared_context", "split_x_ratio", "pose_method"):
             if key in task_cfg:
                 perception[key] = task_cfg[key]
+        if "pose_estimation" in task_cfg:
+            base_pose_est = perception.get("pose_estimation", {})
+            if not isinstance(base_pose_est, dict):
+                raise ValueError("perception.pose_estimation must be a mapping")
+            perception["pose_estimation"] = base_pose_est | task_cfg["pose_estimation"]
         if "noise_seed" in task_cfg:
             policy["noise_seed"] = task_cfg["noise_seed"]
         if "noise_path" in task_cfg:
@@ -418,6 +503,7 @@ def load_config(
         "events",
     ):
         raise ValueError("perception.object_update_mode must be continuous or events")
+    _validate_pose_settings(perception, prompts)
     for key in ("dino_precision", "sam_precision"):
         if perception.get("segmentation", {}).get(key, "float32") not in (
             "float32",

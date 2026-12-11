@@ -543,6 +543,7 @@ class Perception:
     def reset(self):
         self.masks = None
         self._last_depth = None
+        self._last_left_rgb = None
         self._split_masks = {}
         self._projected_protection = None
         self.diagnostics = {}
@@ -580,6 +581,7 @@ class Perception:
         depth = self.stereo.estimate(observation.frame) if object_keys else None
         self.masks = masks
         self._last_depth = depth
+        self._last_left_rgb = observation.frame.left_rgb
         ratio = self.config.perception.get("split_x_ratio", 0.5)
         split_x = int(observation.frame.left_rgb.shape[1] * ratio)
         self._split_masks = {
@@ -658,10 +660,36 @@ class Perception:
             else None
         )
 
+    @staticmethod
+    def _crop_for_vlm(left_rgb: np.ndarray, mask: np.ndarray, *, mirror: bool = False, pad: int = 40):
+        from PIL import Image
+
+        ys, xs = np.nonzero(np.asarray(mask, dtype=bool))
+        if not len(ys):
+            img = cv2.flip(left_rgb, 1) if mirror else left_rgb
+            return Image.fromarray(img)
+        h, w = left_rgb.shape[:2]
+        x1, x2 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + pad + 1)
+        y1, y2 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + pad + 1)
+        crop = left_rgb[y1:y2, x1:x2]
+        if mirror:
+            crop = cv2.flip(crop, 1)
+        return Image.fromarray(crop)
+
     def _locate(self, points, existing=None, *, side="right", side_masks=None):
-        from preprocess.OrientAnything import estimate_frame_pca1
+        from utils.pose_estimators import (
+            PoseEstimationInput,
+            estimate_pose,
+            resolve_pose_method,
+        )
 
         depth = getattr(self, "_last_depth", None)
+        has_metric_depth = (
+            depth is not None
+            and hasattr(depth, "depth_m")
+            and hasattr(depth, "valid_mask")
+        )
+        left_rgb = getattr(self, "_last_left_rgb", None)
         masks = getattr(self, "masks", None)
         exclude_mask = None
         if depth is not None and masks:
@@ -669,6 +697,8 @@ class Perception:
             if self._projected_protection is not None:
                 exclude_mask |= self._projected_protection
         localization_masks = side_masks if side_masks is not None else (masks or {})
+        pose_method_cfg = self.config.perception.get("pose_method", "support_plane_dense")
+        pose_cfg = dict(self.config.perception.get("pose_estimation", {}))
 
         objects = {}
         for key in self.object_keys:
@@ -681,28 +711,78 @@ class Perception:
             )
             if not is_anchor and anchor is None:
                 continue
+            method = resolve_pose_method(pose_method_cfg, key, default="support_plane_dense")
+            raw_pts = np.asarray(pts, dtype=np.float64)
             center_cam, grasp_info = None, None
-            if depth is not None and key in localization_masks:
+            obj_mask = localization_masks.get(key)
+            if depth is not None and obj_mask is not None:
                 center_cam, grasp_info = self.stereo.estimate_volume_center(
                     depth,
-                    localization_masks[key],
-                    pts,
-                    pts.mean(axis=0),
+                    obj_mask,
+                    raw_pts,
+                    raw_pts.mean(axis=0),
                     exclude_mask=exclude_mask,
                 )
+
+            support_normal = None
+            if grasp_info and "support_normal_cam" in grasp_info:
+                support_normal = np.asarray(grasp_info["support_normal_cam"], dtype=np.float64)
+            elif method == "support_plane_dense" and has_metric_depth and obj_mask is not None:
+                plane = self.stereo.fit_support_plane(
+                    depth,
+                    obj_mask,
+                    exclude_mask=exclude_mask,
+                    surface_center_cam=raw_pts.mean(axis=0),
+                )
+                if plane is not None:
+                    support_normal = np.asarray(plane["support_normal_cam"], dtype=np.float64)
+
+            dense_pts = None
+            if method == "support_plane_dense" and has_metric_depth and obj_mask is not None:
+                dense_pts = self.stereo.dense_points_from_mask(
+                    depth,
+                    obj_mask,
+                    max_points=int(pose_cfg.get("dense_cloud_max_points", 4000)),
+                )
+
+            crop_img = None
+            if method == "vlm" and left_rgb is not None and obj_mask is not None:
+                crop_img = self._crop_for_vlm(left_rgb, obj_mask, mirror=(side == "left"))
+
+            pts = raw_pts.copy()
             if side == "left":
-                pts = pts.copy()
                 pts[:, 0] *= -1
+                if dense_pts is not None and len(dense_pts):
+                    dense_pts = dense_pts.copy()
+                    dense_pts[:, 0] *= -1
+                if support_normal is not None:
+                    support_normal = support_normal * [-1.0, 1.0, 1.0]
                 if center_cam is not None:
                     center_cam = center_cam * [-1, 1, 1]
                     for field in ("offset_cam_m", "support_normal_cam"):
                         if grasp_info and field in grasp_info:
                             x, y, z = grasp_info[field]
                             grasp_info = grasp_info | {field: [-x, y, z]}
-            T, _ = estimate_frame_pca1(
-                pts,
-                is_anchor=is_anchor,
-                anchor_center_cam=None if anchor is None else anchor.T_in_cam[:3, 3],
+            try:
+                T, pose_info = estimate_pose(
+                    method,
+                    PoseEstimationInput(
+                        points_cam=pts,
+                        is_anchor=is_anchor,
+                        anchor_center_cam=None if anchor is None else anchor.T_in_cam[:3, 3],
+                        dense_points_cam=dense_pts,
+                        support_normal_cam=support_normal,
+                        volumetric_center_cam=center_cam,
+                        crop_img=crop_img,
+                        cfg=pose_cfg,
+                    ),
+                )
+            except ValueError as exc:
+                if "Unknown stereo object pose method" in str(exc):
+                    raise
+                continue
+            self.diagnostics.setdefault("pose_methods", {})[key] = pose_info.get(
+                "pose_method", method
             )
             if not np.isfinite(T).all() or not np.allclose(
                 T[:3, :3].T @ T[:3, :3], np.eye(3), atol=1e-4

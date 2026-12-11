@@ -119,6 +119,110 @@ class StereoDepthEstimator:
             points = points[np.abs(z - median) <= max(3 * 1.4826 * mad, 0.01)]
         return points
 
+    def dense_points_from_mask(
+        self,
+        depth: StereoDepthResult,
+        mask: np.ndarray,
+        max_points: int = 4000,
+    ) -> np.ndarray:
+        """Unproject valid eroded interior mask depth pixels with MAD outlier filtering."""
+        mask = np.asarray(mask, dtype=bool)
+        if not mask.any():
+            return np.empty((0, 3), dtype=np.float64)
+        mask_u8 = mask.astype(np.uint8)
+        valid = depth.valid_mask & np.isfinite(depth.depth_m)
+        interior = valid & cv2.erode(mask_u8, np.ones((3, 3), np.uint8)).astype(bool)
+        if np.count_nonzero(interior) < 8:
+            interior = valid & mask
+        y, x = np.nonzero(interior)
+        if len(y) < 8:
+            return np.empty((0, 3), dtype=np.float64)
+        z = depth.depth_m[y, x].astype(np.float64)
+        median = np.median(z)
+        mad = np.median(np.abs(z - median))
+        # Match the depth outlier threshold used by the contour selector.
+        keep = np.abs(z - median) <= max(3 * 1.4826 * mad, 0.01)
+        x, y, z = x[keep], y[keep], z[keep]
+        if max_points and len(z) > max_points:
+            indices = np.linspace(0, len(z) - 1, int(max_points), dtype=int)
+            x, y, z = x[indices], y[indices], z[indices]
+        return self._unproject(x, y, z)
+
+    def _ring_points(
+        self,
+        depth: StereoDepthResult,
+        mask: np.ndarray,
+        exclude_mask: np.ndarray | None = None,
+        outer_px: int = 61,
+        inner_px: int = 17,
+    ) -> np.ndarray:
+        mask = np.asarray(mask, dtype=bool)
+        ys_m, xs_m = np.nonzero(mask)
+        if not len(ys_m):
+            return np.empty((0, 3), dtype=np.float64)
+        h, w = mask.shape
+        pad = outer_px // 2 + 2
+        y0, y1 = max(0, int(ys_m.min()) - pad), min(h, int(ys_m.max()) + pad + 1)
+        x0, x1 = max(0, int(xs_m.min()) - pad), min(w, int(xs_m.max()) + pad + 1)
+        roi_mask = mask[y0:y1, x0:x1]
+        mask_u8 = roi_mask.astype(np.uint8)
+        outer = cv2.dilate(
+            mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (outer_px, outer_px))
+        )
+        inner = cv2.dilate(
+            mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (inner_px, inner_px))
+        )
+        valid = depth.valid_mask[y0:y1, x0:x1] & np.isfinite(depth.depth_m[y0:y1, x0:x1])
+        ring = valid & (outer > 0) & (inner == 0) & ~roi_mask
+        if exclude_mask is not None:
+            ring &= ~np.asarray(exclude_mask[y0:y1, x0:x1], dtype=bool)
+        ry, rx = np.nonzero(ring)
+        if not len(ry):
+            return np.empty((0, 3), dtype=np.float64)
+        y, x = ry + y0, rx + x0
+        if len(y) > 2000:
+            indices = np.linspace(0, len(y) - 1, 2000, dtype=int)
+            y, x = y[indices], x[indices]
+        return self._unproject(x, y, depth.depth_m[y, x].astype(np.float64))
+
+    def fit_support_plane(
+        self,
+        depth: StereoDepthResult,
+        mask: np.ndarray,
+        exclude_mask: np.ndarray | None = None,
+        surface_center_cam: np.ndarray | None = None,
+    ) -> dict[str, Any] | None:
+        """Fit a local tabletop support plane around an object mask."""
+        ring_pts = self._ring_points(depth, mask, exclude_mask=exclude_mask)
+        if len(ring_pts) < 50:
+            return None
+        threshold = 0.008
+        plane = _fit_support_plane(ring_pts, threshold)
+        if plane is None:
+            return None
+        normal, intercept = plane
+        ref = (
+            np.asarray(surface_center_cam, dtype=np.float64)
+            if surface_center_cam is not None
+            else ring_pts.mean(axis=0)
+        )
+        if ref.shape == (3,) and np.isfinite(ref).all() and normal @ -ref < 0:
+            normal, intercept = -normal, -intercept
+        residuals = np.abs(ring_pts @ normal + intercept)
+        inliers = residuals[residuals <= threshold]
+        inlier_ratio = len(inliers) / len(ring_pts)
+        if len(inliers) < 40 or inlier_ratio < 0.35:
+            return None
+        median_residual = float(np.median(inliers))
+        if median_residual > 0.006:
+            return None
+        return {
+            "support_normal_cam": normal.tolist(),
+            "support_intercept_m": float(intercept),
+            "plane_residual_m": median_residual,
+            "inlier_ratio": float(inlier_ratio),
+        }
+
     def estimate_volume_center(
         self,
         depth: StereoDepthResult,
@@ -137,20 +241,7 @@ class StereoDepthEstimator:
         r_hat = p_vis / distance
 
         mask = np.asarray(mask, dtype=bool)
-        mask_u8 = mask.astype(np.uint8)
-        valid = depth.valid_mask & np.isfinite(depth.depth_m)
-        interior = valid & cv2.erode(mask_u8, np.ones((3, 3), np.uint8)).astype(bool)
-        if np.count_nonzero(interior) < 8:
-            interior = valid & mask
-        y, x = np.nonzero(interior)
-        obj_pts = np.empty((0, 3), dtype=np.float64)
-        if len(y) >= 8:
-            z = depth.depth_m[y, x].astype(np.float64)
-            median = np.median(z)
-            mad = np.median(np.abs(z - median))
-            # Match the depth outlier threshold used by the contour selector.
-            keep = np.abs(z - median) <= max(3 * 1.4826 * mad, 0.01)
-            obj_pts = self._unproject(x[keep], y[keep], z[keep])
+        obj_pts = self.dense_points_from_mask(depth, mask, max_points=0)
         if len(obj_pts) < 8:
             obj_pts = np.asarray(surface_points, dtype=np.float64).reshape(-1, 3)
             obj_pts = obj_pts[np.isfinite(obj_pts).all(axis=1)]
@@ -164,18 +255,7 @@ class StereoDepthEstimator:
                 "offset_cam_m": [0.0, 0.0, 0.0],
             }
 
-        outer_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (61, 61))
-        inner_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
-        outer = cv2.dilate(mask_u8, outer_kernel)
-        inner = cv2.dilate(mask_u8, inner_kernel)
-        ring = valid & (outer > 0) & (inner == 0) & ~mask
-        if exclude_mask is not None:
-            ring &= ~np.asarray(exclude_mask, dtype=bool)
-        y, x = np.nonzero(ring)
-        if len(y) > 2000:
-            indices = np.linspace(0, len(y) - 1, 2000, dtype=int)
-            y, x = y[indices], x[indices]
-        ring_pts = self._unproject(x, y, depth.depth_m[y, x].astype(np.float64))
+        ring_pts = self._ring_points(depth, mask, exclude_mask=exclude_mask)
         offset_cam, info = _support_center_offset(
             ring_pts, obj_pts, p_vis, r_hat, w_min_m
         )

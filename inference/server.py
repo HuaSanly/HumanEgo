@@ -44,7 +44,6 @@ SEMANTICS_BY_ARM_MODE = {
         ("single_right", "right"), ("single_left", "left"), ("bimanual", "bimanual")
     )
 }
-SEMANTICS = SEMANTICS_BY_ARM_MODE["single_right"]
 COMPONENTS = ("x", "y", "z", "R00", "R01", "R10", "R11", "R20", "R21", "grasp")
 
 

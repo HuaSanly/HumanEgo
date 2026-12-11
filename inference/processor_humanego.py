@@ -87,9 +87,10 @@ def observation_from_batch(batch, arm_mode="single_right"):
         ):
             raise ValueError(f"Invalid canonical RGB image head_{side}")
         scaled = image[0].transpose(1, 2, 0) * 255
-        if not np.allclose(scaled, np.rint(scaled), atol=1e-4):
+        rounded = np.rint(scaled)
+        if not np.allclose(scaled, rounded, atol=1e-4):
             raise ValueError("Canonical image must originate from uint8 RGB")
-        images.append(np.rint(scaled).astype(np.uint8))
+        images.append(rounded.astype(np.uint8))
     obs = Observation(StereoFrame(*images), robots=robots, arm_active=arm_active)
     validate_observation(obs)
     return obs
@@ -235,11 +236,6 @@ class HumanEgoPerceptionStep(ProcessorStep):
         self.processor = None
         self.startup_probe_allowed = True
 
-    def _processor(self):
-        if self.processor is None:
-            self.processor = HumanEgoProcessor(self.config, Perception(self.config))
-        return self.processor
-
     def __call__(self, transition):
         batch = transition["observation"]
         task = (transition.get("complementary_data") or {}).get("task")
@@ -258,7 +254,9 @@ class HumanEgoPerceptionStep(ProcessorStep):
             )
             and all(not value.any().item() for value in batch.values())
         )
-        processor = self._processor()
+        if self.processor is None:
+            self.processor = HumanEgoProcessor(self.config, Perception(self.config))
+        processor = self.processor
         if probe:
             logger.debug("warmup_probe: startup only, no client observation")
             # Startup-only probe creates no reference, objects or actionable scene.

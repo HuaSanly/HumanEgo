@@ -53,10 +53,6 @@ from .data_types import ObjectState
 logger = logging.getLogger(__name__)
 
 
-def _inv(T: np.ndarray) -> np.ndarray:
-    return np.linalg.inv(T)
-
-
 @dataclass
 class _ODEGraphState:
     key: tuple
@@ -183,7 +179,7 @@ class ICTPolicy:
     def _T_cam_in_ref(self, anchor: Optional[ObjectState]) -> np.ndarray:
         """Camera->reference transform. Anchor frame = the anchor object's frame."""
         if self.frame_mode == "anchor_frame" and anchor is not None:
-            return _inv(anchor.T_in_cam)
+            return np.linalg.inv(anchor.T_in_cam)
         return np.eye(4, dtype=np.float32)  # camera_frame: reference IS the camera
 
     # ================================================================
@@ -244,7 +240,7 @@ class ICTPolicy:
 
         def hand_in_entity(T_ent_in_ref: np.ndarray) -> np.ndarray:
             """Pose of each hand expressed in the entity frame (9D single / 18D dual)."""
-            T_ref_in_ent = _inv(T_ent_in_ref)
+            T_ref_in_ent = np.linalg.inv(T_ent_in_ref)
             rels = []
             for s in self.sides:
                 T_h = hands_in_ref.get(s)
@@ -435,4 +431,4 @@ class ICTPolicy:
         T_ref_in_cam = anchor.T_in_cam if (self.frame_mode == "anchor_frame" and anchor is not None) \
             else np.eye(4, dtype=np.float32)
         T_hand_in_cam = T_ref_in_cam @ T_hand_in_ref
-        return T_hand_in_cam @ _inv(T_align)
+        return T_hand_in_cam @ np.linalg.inv(T_align)

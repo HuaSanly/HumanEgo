@@ -32,9 +32,8 @@ class StereoDepthEstimator:
             raise ValueError(
                 "SGBM contract requires matching rectified left/right intrinsics"
             )
-        self.P_left = self.K @ np.eye(4)[:3]
-        self.P_right = right_K @ np.linalg.inv(transform)[:3]
-        self.focal_baseline = -self.P_right[0, 3]
+        right_projection = right_K @ np.linalg.inv(transform)[:3]
+        self.focal_baseline = -right_projection[0, 3]
         opts = config.perception.get("stereo", {})
         self.min_depth, self.max_depth = opts.get("depth_range_m", [0.15, 2.5])
         self.lr_threshold = float(opts.get("lr_threshold_px", 1.0))
@@ -194,33 +193,15 @@ class StereoDepthEstimator:
     ) -> dict[str, Any] | None:
         """Fit a local tabletop support plane around an object mask."""
         ring_pts = self._ring_points(depth, mask, exclude_mask=exclude_mask)
-        if len(ring_pts) < 50:
-            return None
-        threshold = 0.008
-        plane = _fit_support_plane(ring_pts, threshold)
+        plane, _ = _measure_support_plane(ring_pts, surface_center_cam)
         if plane is None:
             return None
-        normal, intercept = plane
-        ref = (
-            np.asarray(surface_center_cam, dtype=np.float64)
-            if surface_center_cam is not None
-            else ring_pts.mean(axis=0)
-        )
-        if ref.shape == (3,) and np.isfinite(ref).all() and normal @ -ref < 0:
-            normal, intercept = -normal, -intercept
-        residuals = np.abs(ring_pts @ normal + intercept)
-        inliers = residuals[residuals <= threshold]
-        inlier_ratio = len(inliers) / len(ring_pts)
-        if len(inliers) < 40 or inlier_ratio < 0.35:
-            return None
-        median_residual = float(np.median(inliers))
-        if median_residual > 0.006:
-            return None
+        normal, intercept, inlier_ratio, median_residual = plane
         return {
             "support_normal_cam": normal.tolist(),
             "support_intercept_m": float(intercept),
             "plane_residual_m": median_residual,
-            "inlier_ratio": float(inlier_ratio),
+            "inlier_ratio": inlier_ratio,
         }
 
     def estimate_volume_center(
@@ -291,7 +272,10 @@ def _visible_short_axis_width(points, p_vis, r_hat):
     return float(high - low)
 
 
-def _fit_support_plane(points, threshold):
+def _measure_support_plane(points, surface_center_cam):
+    if len(points) < 50:
+        return None, "insufficient_ring_points"
+    threshold = 0.008
     rng = np.random.default_rng(0)
     best_inliers = None
     best_count = 0
@@ -307,34 +291,39 @@ def _fit_support_plane(points, threshold):
         if count > best_count:
             best_inliers, best_count = inliers, count
     if best_count < 40:
-        return None
+        return None, "insufficient_plane_inliers"
 
     inlier_points = points[best_inliers]
     center = inlier_points.mean(axis=0)
     _, _, vh = np.linalg.svd(inlier_points - center, full_matrices=False)
     normal = vh[-1]
-    return normal, -float(center @ normal)
+    intercept = -float(center @ normal)
+    ref = (
+        np.asarray(surface_center_cam, dtype=np.float64)
+        if surface_center_cam is not None
+        else points.mean(axis=0)
+    )
+    if ref.shape == (3,) and np.isfinite(ref).all() and normal @ -ref < 0:
+        normal, intercept = -normal, -intercept
+
+    residuals = np.abs(points @ normal + intercept)
+    inliers = residuals[residuals <= threshold]
+    inlier_ratio = len(inliers) / len(points)
+    if len(inliers) < 40 or inlier_ratio < 0.35:
+        return None, "insufficient_plane_inliers"
+    median_residual = float(np.median(inliers))
+    if median_residual > 0.006:
+        return None, "poor_support_plane_quality"
+    return (normal, intercept, inlier_ratio, median_residual), None
 
 
 def _support_center_offset(ring_pts, obj_pts, p_vis, r_hat, w_min_m):
-    if len(ring_pts) < 50:
-        return None, {"fallback_reason": "insufficient_ring_points"}
-    threshold = 0.008
-    plane = _fit_support_plane(ring_pts, threshold)
+    plane, reason = _measure_support_plane(ring_pts, p_vis)
     if plane is None:
-        return None, {"fallback_reason": "insufficient_plane_inliers"}
-    normal, intercept = plane
-    if normal @ -p_vis < 0:
-        normal, intercept = -normal, -intercept
-
-    residuals = np.abs(ring_pts @ normal + intercept)
-    inliers = residuals[residuals <= threshold]
-    inlier_ratio = len(inliers) / len(ring_pts)
-    if len(inliers) < 40 or inlier_ratio < 0.35:
-        return None, {"fallback_reason": "insufficient_plane_inliers"}
-    median_residual = float(np.median(inliers))
+        return None, {"fallback_reason": reason}
+    normal, intercept, inlier_ratio, median_residual = plane
     normal_component = float(r_hat @ normal)
-    if median_residual > 0.006 or -normal_component < 0.25:
+    if -normal_component < 0.25:
         return None, {"fallback_reason": "poor_support_plane_quality"}
 
     h_top = float(np.percentile(obj_pts @ normal + intercept, 85))

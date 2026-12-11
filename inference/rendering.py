@@ -71,9 +71,10 @@ def _draw(image, points, pose, K, radius, colors, core):
         if p[2] <= 0.1:
             stats["depth_clipped"] += 1
             continue
-        uv = K @ p
-        projected.append((uv[:2] / uv[2]).tolist())
-        x, y = (uv[:2] / uv[2]).astype(int)
+        pixel = K @ p
+        uv = pixel[:2] / pixel[2]
+        projected.append(uv.tolist())
+        x, y = uv.astype(int)
         if (
             -radius <= x < image.shape[1] + radius
             and -radius <= y < image.shape[0] + radius
@@ -99,6 +100,17 @@ def render_scene(
     diagnostics=None,
 ) -> np.ndarray:
     """K matches the 640x480 input; output uses the training reference canvas."""
+    image, _ = render_side_scene(background_bgr, scene, K, settings, diagnostics=diagnostics)
+    return image
+
+
+def render_side_scene(
+    background_bgr, scene, K, settings=None, *, is_flip=False, diagnostics=None
+):
+    """Render a policy-frame scene and return its training-canvas intrinsics."""
+    if is_flip:
+        K = mirror_intrinsics_exact(K, background_bgr.shape[1])
+        background_bgr = cv2.flip(background_bgr, 1)
     opts = TRAINING_RENDERING if settings is None else settings
     image = cv2.resize(background_bgr, tuple(opts["canvas_hw"][::-1]))
     K = canvas_intrinsics(K, canvas_hw=opts["canvas_hw"])
@@ -129,16 +141,4 @@ def render_scene(
         )
         if diagnostics is not None:
             diagnostics[key] = object_stats
-    return image
-
-
-def render_side_scene(
-    background_bgr, scene, K, settings=None, *, is_flip=False, diagnostics=None
-):
-    """Render a policy-frame scene and return its training-canvas intrinsics."""
-    if is_flip:
-        K = mirror_intrinsics_exact(K, background_bgr.shape[1])
-        background_bgr = cv2.flip(background_bgr, 1)
-    opts = TRAINING_RENDERING if settings is None else settings
-    image = render_scene(background_bgr, scene, K, opts, diagnostics=diagnostics)
-    return image, canvas_intrinsics(K, canvas_hw=opts["canvas_hw"])
+    return image, K

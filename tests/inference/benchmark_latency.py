@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import torch
 from lerobot.inference import ExecutionMode, ObservationSnapshot
+from lerobot_policy_humanego import processor_humanego
 from lerobot_policy_humanego.config import load_config
 from lerobot_policy_humanego.perception import Inpainter
 from lerobot_policy_humanego.server import load_runner, server_config
@@ -83,7 +84,6 @@ def main():
     perception = processor.perception
     engine = perception.segmentation
     policy = runner.policy.policy
-    from lerobot_policy_humanego import rendering
 
     if args.observation.is_dir():
         data = {
@@ -112,7 +112,9 @@ def main():
             torch.cuda.synchronize()
             stages[name] += time.perf_counter() - start
             if name == "render":
-                captured.update(clean=a[0], canvas=value)
+                captured.update(
+                    clean=a[0], canvas=value[0], is_flip=kw.get("is_flip", False)
+                )
             elif name == "policy_ode":
                 captured["done_prob"] = float(value[1])
             return value
@@ -126,7 +128,7 @@ def main():
         (perception.stereo, "estimate", "stereo"),
         (perception.stereo, "points_from_mask", "keypoints"),
         (Inpainter, "inpaint", "lama"),
-        (rendering, "render_scene", "render"),
+        (processor_humanego, "render_side_scene", "render"),
         (policy, "prepare_image", "policy_image"),
         (policy, "build_ict", "ict"),
         (policy, "compute_anchor_uv", "anchor_uv"),
@@ -253,6 +255,8 @@ def main():
                 actions = result.canonical_actions.cpu().numpy()
                 masks = {k: v.copy() for k, v in perception.masks.items()}
                 clean, canvas = captured["clean"], captured["canvas"]
+                if captured["is_flip"]:
+                    clean = cv2.flip(clean, 1)
                 done_prob = captured["done_prob"]
                 if reference is None:
                     reference = {

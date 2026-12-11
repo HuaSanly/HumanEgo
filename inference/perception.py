@@ -665,16 +665,13 @@ class Perception:
         from PIL import Image
 
         ys, xs = np.nonzero(np.asarray(mask, dtype=bool))
-        if not len(ys):
-            img = cv2.flip(left_rgb, 1) if mirror else left_rgb
-            return Image.fromarray(img)
-        h, w = left_rgb.shape[:2]
-        x1, x2 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + pad + 1)
-        y1, y2 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + pad + 1)
-        crop = left_rgb[y1:y2, x1:x2]
-        if mirror:
-            crop = cv2.flip(crop, 1)
-        return Image.fromarray(crop)
+        crop = left_rgb
+        if len(ys):
+            h, w = left_rgb.shape[:2]
+            x1, x2 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + pad + 1)
+            y1, y2 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + pad + 1)
+            crop = left_rgb[y1:y2, x1:x2]
+        return Image.fromarray(cv2.flip(crop, 1) if mirror else crop)
 
     def _locate(self, points, existing=None, *, side="right", side_masks=None):
         from utils.pose_estimators import (
@@ -683,14 +680,14 @@ class Perception:
             resolve_pose_method,
         )
 
-        depth = getattr(self, "_last_depth", None)
+        depth = self._last_depth
         has_metric_depth = (
             depth is not None
             and hasattr(depth, "depth_m")
             and hasattr(depth, "valid_mask")
         )
-        left_rgb = getattr(self, "_last_left_rgb", None)
-        masks = getattr(self, "masks", None)
+        left_rgb = self._last_left_rgb
+        masks = self.masks
         exclude_mask = None
         if depth is not None and masks:
             exclude_mask = np.logical_or.reduce(list(masks.values()), axis=0)
@@ -713,37 +710,31 @@ class Perception:
                 continue
             method = resolve_pose_method(pose_method_cfg, key, default="support_plane_dense")
             raw_pts = np.asarray(pts, dtype=np.float64)
-            center_cam, grasp_info = None, None
+            center_cam = grasp_info = support_normal = dense_pts = None
             obj_mask = localization_masks.get(key)
             if depth is not None and obj_mask is not None:
+                surface_center = raw_pts.mean(axis=0)
                 center_cam, grasp_info = self.stereo.estimate_volume_center(
                     depth,
                     obj_mask,
                     raw_pts,
-                    raw_pts.mean(axis=0),
+                    surface_center,
                     exclude_mask=exclude_mask,
                 )
-
-            support_normal = None
-            if grasp_info and "support_normal_cam" in grasp_info:
-                support_normal = np.asarray(grasp_info["support_normal_cam"], dtype=np.float64)
-            elif method == "support_plane_dense" and has_metric_depth and obj_mask is not None:
-                plane = self.stereo.fit_support_plane(
-                    depth,
-                    obj_mask,
-                    exclude_mask=exclude_mask,
-                    surface_center_cam=raw_pts.mean(axis=0),
-                )
-                if plane is not None:
-                    support_normal = np.asarray(plane["support_normal_cam"], dtype=np.float64)
-
-            dense_pts = None
-            if method == "support_plane_dense" and has_metric_depth and obj_mask is not None:
-                dense_pts = self.stereo.dense_points_from_mask(
-                    depth,
-                    obj_mask,
-                    max_points=int(pose_cfg.get("dense_cloud_max_points", 4000)),
-                )
+                if grasp_info and "support_normal_cam" in grasp_info:
+                    support_normal = np.asarray(grasp_info["support_normal_cam"], dtype=np.float64)
+                if method == "support_plane_dense" and has_metric_depth:
+                    if support_normal is None:
+                        plane = self.stereo.fit_support_plane(
+                            depth, obj_mask, exclude_mask=exclude_mask,
+                            surface_center_cam=surface_center,
+                        )
+                        if plane is not None:
+                            support_normal = np.asarray(plane["support_normal_cam"], dtype=np.float64)
+                    dense_pts = self.stereo.dense_points_from_mask(
+                        depth, obj_mask,
+                        max_points=int(pose_cfg.get("dense_cloud_max_points", 4000)),
+                    )
 
             crop_img = None
             if method == "vlm" and left_rgb is not None and obj_mask is not None:
@@ -781,13 +772,7 @@ class Perception:
                 if "Unknown stereo object pose method" in str(exc):
                     raise
                 continue
-            self.diagnostics.setdefault("pose_methods", {})[key] = pose_info.get(
-                "pose_method", method
-            )
-            if not np.isfinite(T).all() or not np.allclose(
-                T[:3, :3].T @ T[:3, :3], np.eye(3), atol=1e-4
-            ):
-                continue
+            self.diagnostics.setdefault("pose_methods", {})[key] = pose_info["pose_method"]
             local = (pts - T[:3, 3]) @ T[:3, :3]
             pose_f32, local_f32 = T.astype(np.float32), local.astype(np.float32)
             if center_cam is None:
@@ -964,11 +949,12 @@ class Perception:
         if self._projected_protection is not None:
             protected |= self._projected_protection
         mask = self.masks["arms"] & ~protected
+        has_mask = bool(mask.any())
         if trace:
             trace.image("masks/protected_objects.png", protected.astype(np.uint8) * 255)
             trace.image("masks/arms_to_erase.png", mask.astype(np.uint8) * 255)
-            trace.json("lama/status.json", {"requested": bool(mask.any())})
-        if not mask.any():
+            trace.json("lama/status.json", {"requested": has_mask})
+        if not has_mask:
             self.diagnostics["inpainting"] = "empty_mask"
             return bgr
         start = time.perf_counter()

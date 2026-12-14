@@ -56,7 +56,7 @@ def _read_task(path: Path, name: str) -> dict[str, Any]:
     task = _read_yaml(path)
     required = {"ckpt", "anchor_key", "object_prompts"}
     optional = {
-        "name", "description", "object_colors", "grasp_assist", "placement_clearance",
+        "name", "description", "object_colors", "grasp_assist",
         "noise_seed", "noise_path", "split_key", "shared_context", "split_x_ratio",
         "pose_method", "pose_estimation",
     }
@@ -72,10 +72,7 @@ def _read_task(path: Path, name: str) -> dict[str, Any]:
         )
     if "name" in task and task["name"] != name:
         raise ValueError(f"{path}: task name {task['name']!r} must match {name!r}")
-    for key in (
-        "object_prompts", "object_colors", "grasp_assist",
-        "placement_clearance", "pose_estimation",
-    ):
+    for key in ("object_prompts", "object_colors", "grasp_assist", "pose_estimation"):
         if key in task and not isinstance(task[key], dict):
             raise ValueError(f"{path}: {key} must be a mapping")
     return task
@@ -109,13 +106,9 @@ def _grasp_assist_settings(settings: Any, prompts: dict[str, str]) -> dict[str, 
 
 
 def grasp_assist_for_side(settings: dict[str, Any], side: str) -> dict[str, Any]:
-    """Resolve overrides and express the offset in the side's policy frame."""
+    """Resolve the base grasp assist settings and the given side's overrides."""
     overrides = settings.get("arms", {}).get(side, {})
-    resolved = {key: value for key, value in settings.items() if key != "arms"} | overrides
-    if side == "left" and "target_offset_cam_m" in overrides:
-        dx, dy, dz = overrides["target_offset_cam_m"]
-        resolved["target_offset_cam_m"] = [-dx, dy, dz]
-    return resolved
+    return {key: value for key, value in settings.items() if key != "arms"} | overrides
 
 
 def _validate_grasp_assist(settings, prompts, section):
@@ -127,23 +120,13 @@ def _validate_grasp_assist(settings, prompts, section):
         "trigger_distance_m": 0.15,
         "position_gain": 0.8,
         "max_correction_m": 0.08,
-        "target_offset_cam_m": [0.0, 0.0, 0.0],
-        "approach_ramp_steps": 12,
-        "max_approach_step_m": 0.003,
-        "ramp_from_chunk_start": True,
-        "delay_close_for_ramp": True,
-        "hold_steps": 6,
-        "release_ramp_steps": 12,
     }
-    if settings.keys() - defaults.keys():
-        raise ValueError(f"{section} has unknown settings")
+    unknown = settings.keys() - defaults.keys()
+    if unknown:
+        unknown_names = ", ".join(sorted(map(str, unknown)))
+        raise ValueError(f"{section} has unknown settings: {unknown_names}")
     settings = defaults | settings
-    for name in (
-        "enabled",
-        "estimate_volume_center",
-        "ramp_from_chunk_start",
-        "delay_close_for_ramp",
-    ):
+    for name in ("enabled", "estimate_volume_center"):
         if type(settings[name]) is not bool:
             raise ValueError(f"{section}.{name} must be a boolean")
     key = settings["target_object_key"]
@@ -165,27 +148,6 @@ def _validate_grasp_assist(settings, prompts, section):
         raise ValueError(f"{section}.position_gain must be in [0, 1]")
     if settings["max_correction_m"] < 0:
         raise ValueError(f"{section}.max_correction_m must be non-negative")
-    max_step = settings["max_approach_step_m"]
-    if max_step is not None:
-        if not _is_finite_number(max_step) or max_step < 0:
-            raise ValueError(
-                f"{section}.max_approach_step_m must be null or a finite non-negative number"
-            )
-        settings["max_approach_step_m"] = float(max_step)
-    offset = settings["target_offset_cam_m"]
-    if (
-        not isinstance(offset, (list, tuple))
-        or len(offset) != 3
-        or not all(_is_finite_number(value) for value in offset)
-    ):
-        raise ValueError(
-            f"{section}.target_offset_cam_m must contain three finite numbers"
-        )
-    settings["target_offset_cam_m"] = [float(value) for value in offset]
-    for name in ("approach_ramp_steps", "hold_steps", "release_ramp_steps"):
-        steps = settings[name]
-        if type(steps) is not int or steps < 0:
-            raise ValueError(f"{section}.{name} must be a non-negative integer")
     return settings
 
 
@@ -265,71 +227,6 @@ def _validate_pose_settings(
     perception["pose_estimation"] = merged
 
 
-def _placement_clearance_arms(settings, section):
-    if not isinstance(settings, dict):
-        raise ValueError(f"{section} must be a mapping")
-    arms = settings.get("arms", {})
-    if not isinstance(arms, dict) or arms.keys() - {"right", "left"}:
-        raise ValueError(f"{section}.arms must be a mapping of right/left overrides")
-    for side, values in arms.items():
-        if not isinstance(values, dict):
-            raise ValueError(f"{section}.arms.{side} must be a mapping")
-    return arms
-
-
-def _placement_clearance_settings(settings: Any, prompts: dict[str, str]) -> dict[str, Any]:
-    section = "deployment.placement_clearance"
-    arms = _placement_clearance_arms(settings, section)
-    base = _validate_placement_clearance(
-        {key: value for key, value in settings.items() if key != "arms"},
-        prompts,
-        section,
-    )
-    overrides = {}
-    for side in ("right", "left"):
-        values = arms.get(side, {})
-        validated = _validate_placement_clearance(base | values, prompts, f"{section}.arms.{side}")
-        overrides[side] = {key: validated[key] for key in values}
-    return base | {"arms": overrides}
-
-
-def placement_clearance_for_side(settings: dict[str, Any], side: str) -> dict[str, Any]:
-    """Resolve the base placement clearance settings and the given side's overrides."""
-    overrides = settings.get("arms", {}).get(side, {})
-    return {key: value for key, value in settings.items() if key != "arms"} | overrides
-
-
-def _validate_placement_clearance(settings, prompts, section):
-    defaults = {
-        "enabled": False,
-        "target_object_key": None,
-        "clearance_above_top_m": 0.04,
-        "min_height_m": 0.0,
-        "horizontal_margin_m": 0.06,
-        "horizontal_blend_m": 0.05,
-        "max_lift_m": 0.12,
-        "require_closed_gripper": True,
-    }
-    if settings.keys() - defaults.keys():
-        raise ValueError(f"{section} has unknown settings")
-    settings = defaults | settings
-    for name in ("enabled", "require_closed_gripper"):
-        if type(settings[name]) is not bool:
-            raise ValueError(f"{section}.{name} must be a boolean")
-    key = settings["target_object_key"]
-    if key is not None and (not isinstance(key, str) or key not in prompts):
-        raise ValueError(f"{section}.target_object_key must be null or name an object prompt")
-    for name in (
-        "clearance_above_top_m", "min_height_m", "horizontal_margin_m",
-        "horizontal_blend_m", "max_lift_m",
-    ):
-        value = settings[name]
-        if not _is_finite_number(value) or value < 0:
-            raise ValueError(f"{section}.{name} must be a finite non-negative number")
-        settings[name] = float(value)
-    return settings
-
-
 def load_config(
     path: str | Path, *, task: str | None = None, arm_mode: str | None = None
 ) -> InferenceConfig:
@@ -349,6 +246,8 @@ def load_config(
     camera = dict(values["camera"])
     perception = dict(values["perception"])
     deployment = dict(values["deployment"])
+    if "placement_clearance" in deployment:
+        raise ValueError("deployment.placement_clearance has been removed")
     mode = arm_mode if arm_mode is not None else deployment.get("arm_mode", "single_right")
     if not isinstance(mode, str) or mode not in ARM_SIDES:
         raise ValueError("deployment.arm_mode must be single_right, single_left or bimanual")
@@ -417,19 +316,6 @@ def load_config(
                     if key not in ("right", "left")
                 }
             deployment["grasp_assist"] = merged
-        if "placement_clearance" in task_cfg:
-            base = deployment.get("placement_clearance", {})
-            task_clearance = task_cfg["placement_clearance"]
-            base_arms = _placement_clearance_arms(base, "deployment.placement_clearance")
-            task_arms = _placement_clearance_arms(
-                task_clearance, f"{task_source}: placement_clearance"
-            )
-            deployment["placement_clearance"] = base | task_clearance | {
-                "arms": {
-                    side: base_arms.get(side, {}) | task_arms.get(side, {})
-                    for side in base_arms.keys() | task_arms.keys()
-                }
-            }
 
     policy["ckpt"] = str(_resolve_path(policy.get("ckpt"), ckpt_source))
     policy.setdefault("noise_seed", 0)
@@ -559,9 +445,6 @@ def load_config(
     deployment["trajectory_smoothing"] = smoothing
     deployment["grasp_assist"] = _grasp_assist_settings(
         deployment.get("grasp_assist", {}), prompts
-    )
-    deployment["placement_clearance"] = _placement_clearance_settings(
-        deployment.get("placement_clearance", {}), prompts
     )
 
     return InferenceConfig(

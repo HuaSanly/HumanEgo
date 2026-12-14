@@ -33,7 +33,7 @@ bash setup.sh inference
 | `intrinsics.yaml` | 左右校正内参、`image_size_hw: [480,640]`、`rectified: true` |
 | `extrinsics.yaml` | 米制 `T_left_from_right`、`T_EE_from_hand` |
 
-`params.yaml` 中的 `task: pick_cube` 选择默认任务。`tasks_dir: tasks` 相对于 `params.yaml`，省略时也默认使用 `tasks`。任务名对应文件名，例如 `serve_bread` 对应 `cfg/inference/tasks/serve_bread.yaml`。任务文件必须包含 `ckpt`、`anchor_key` 和 `object_prompts`。任务文件可覆盖 `noise_seed`、`noise_path`，或合并 `object_colors`、`grasp_assist`、`placement_clearance`。其中的 `ckpt` 和 `noise_path` 相对于任务文件解析。
+`params.yaml` 中的 `task: pick_cube` 选择默认任务。`tasks_dir: tasks` 相对于 `params.yaml`，省略时也默认使用 `tasks`。任务名对应文件名，例如 `serve_bread` 对应 `cfg/inference/tasks/serve_bread.yaml`。任务文件必须包含 `ckpt`、`anchor_key` 和 `object_prompts`。任务文件可覆盖 `noise_seed`、`noise_path`，或合并 `object_colors` 和 `grasp_assist`。其中的 `ckpt` 和 `noise_path` 相对于任务文件解析。
 
 配置了任务时，任务中的字段优先于同名的内联配置。旧版配置可继续在 `policy` 和 `perception` 中定义任务参数。
 
@@ -77,31 +77,19 @@ DINO、SAM2 和启用时的 LaMa 优先直接从本地路径或本地 Hugging Fa
 
 `deployment.grasp_assist.estimate_volume_center` 默认是 `true`。抓取辅助会用双目深度自动估计物体的体积中心，用于选择最近物体和计算闭合目标。局部支撑平面及物体高度通过检查时，目标高度取估计顶部高度的一半（`local_support_half_top`），目标离支撑面的高度下限为 8 mm，并补偿可见表面的偏移。支撑面不可靠时，沿视线按物体可见短轴宽度向内偏移（`bbox_ray_fallback`）。可见宽度不足、缺少估计或将此项设为 `false` 时，沿用可见表面中心。估计偏移保存在物体局部坐标系中，`ObjectState.T_in_cam`、`ObjectState.kpts_local` 和策略输入保持原样。
 
-目标手中心为物体中心加 `target_offset_cam_m`，单位为米，坐标系为左目校正光学坐标系。服务用 `T_EE_from_hand` 和闭合起点姿态换算末端目标。距离超过 `trigger_distance_m`（默认 `0.15` m）时跳过；其余情况按 `position_gain`（默认 `0.8`）修正闭合起点，修正向量长度最多为 `max_correction_m`（默认 `0.08` m）。
+目标手中心取物体中心，单位为米，坐标系为左目校正光学坐标系。服务用 `T_EE_from_hand` 和闭合起点姿态换算末端目标。距离超过 `trigger_distance_m`（默认 `0.15` m，必须大于 0）时跳过。距离在阈值内时，误差向量乘以 `position_gain`（默认 `0.8`，范围 `[0, 1]`），修正向量长度最多为 `max_correction_m`（默认 `0.08` m，必须非负）。
 
-`approach_ramp_steps`、`hold_steps`、`release_ramp_steps` 默认为 `12 / 6 / 12`。位置修正以 Smoothstep 渐入，闭合时稳定末端位置和姿态，随后平滑衰减残余偏差。保持步数设为 `0` 时，闭合阶段仅修正闭合点的位置，退出阶段仅衰减位置偏差。
+服务从动作块第 0 步到闭合起点计算末端轨迹的累计弧长，并用相对弧长计算 Smoothstep 权重。第 0 步的修正为 0，闭合起点应用完整修正。若这段轨迹的总弧长不超过 0.1 mm，则按步数比例计算权重。闭合起点及之后的每步都叠加同一平移量，保留原轨迹的相对运动。若第 0 步即满足闭合条件，整块都叠加完整修正。
 
-以下参数仅在抓取辅助开启且触发时生效。可在 `deployment.grasp_assist` 下的 `arms.right` 和 `arms.left` 中分别覆盖。
+各参数可在 `deployment.grasp_assist.arms.right` 和 `deployment.grasp_assist.arms.left` 中分别覆盖，两侧默认都继承公共配置。抓取辅助在轨迹平滑后只修正末端位置，保留姿态、夹爪概率、闭合时机和 `done_prob`。
 
-- `max_approach_step_m` 默认是 `0.003` m，根据修正量计算渐入所需的最少步数。上限只用于渐入附加位移。设为 `null` 或 `0` 关闭此上限。
-- `ramp_from_chunk_start` 默认是 `true`，从动作块第 0 步以零修正开始渐入。设为 `false` 时从原闭合点按所需步数向前回推渐入起点。
-- `delay_close_for_ramp` 默认是 `true`。渐入步数不足时，顺延闭合与后续动作，在等待期间固定原闭合点的基线位姿并抑制夹爪闭合。动作块无法同时容纳渐入和预留的闭合步数时，本块只做渐入，夹爪保持在闭合阈值以下。设为 `false` 时保留原闭合时机，渐入附加位移可能超过上限。单步动作块直接应用闭合修正。
-
-抓取辅助在轨迹平滑后执行。`done_prob` 沿用模型输出，夹爪概率仅在顺延或抑制闭合时调整。应用时，`grasp_assist_applied` 日志包含实际闭合步 `effective_close_step`、渐入范围 `ramp`、渐入附加位移最大步长 `max_added_step_m` 和夹爪调整标记 `grasp_delayed`。`full` 诊断保存原始的 `output/predicted_ee_actions.npy`、开启平滑时的 `output/smoothed_ee_actions.npy`、辅助后的 `output/assisted_ee_actions.npy` 和 `output/grasp_assist.json`。JSON 增加 `effective_close_idx`（未安排闭合时为 `null`）、`ramp_start`、`ramp_steps`、`required_ramp_steps`、`reached_target`、`grasp_delayed` 和 `max_added_step_m`。
+`grasp_assist_applied` 日志记录手臂、目标、闭合步、接近弧长、末端目标距离及位置修正向量。`full` 诊断保存原始的 `output/predicted_ee_actions.npy`、开启平滑时的 `output/smoothed_ee_actions.npy`、辅助后的 `output/assisted_ee_actions.npy` 和 `output/grasp_assist.json`。JSON 还包含目标手中心，以及是否使用体积中心和对应的估计信息。
 
 ### 动作轨迹平滑
 
 `deployment.trajectory_smoothing.enabled` 默认是 `false`。设为 `true` 并重启后，服务从每次观测的实测末端位姿出发，对 50 步目标位置做 EMA，对姿态做 Slerp。`alpha_pos` 和 `alpha_rot` 表示上一平滑位姿的权重，默认均为 `0.5`，取值为 `[0, 1)`。`0` 直通对应分量。权重越大，位姿响应越慢。夹爪概率、`done_prob` 和 30 Hz 动作频率沿用原有约定。
 
 回放时可开启 `full` 诊断，用 `output/predicted_ee_actions.npy` 和 `output/published_actions.npy` 对比解码预测与已发布动作，检查相邻点的位移、转角和夹爪闭合时的末端位置。
-
-### 放置净空保护
-
-`deployment.placement_clearance.enabled` 默认为 `false`。开启后，仅在当前手臂已锁定物体、目标容器可用且其局部支撑平面及顶部高度通过质检时检查净空。`require_closed_gripper` 默认为 `true`，此时还要求实测夹爪值 `> 0.5`。`target_object_key: null` 使用 `scene.model_anchor_key`，即排序后的第一个物体键。`pick_cube` 的容器是默认目标 `obj1`。`serve_bread` 可设置 `target_object_key: obj2` 选择盘子。目标键与手中锁定物体相同时跳过。可通过 `arms.right` 和 `arms.left` 分别覆盖，也可在任务 YAML 中合并配置。
-
-保护在轨迹平滑和抓取辅助之后执行。目标高度取 `h_top_m + clearance_above_top_m`（余量默认 `0.04` m）与 `min_height_m`（默认 `0.0` m）中的较大值。水平保护半径是在目标估计半径上加 `horizontal_margin_m`（默认 `0.06` m），边缘外侧按 `horizontal_blend_m`（默认 `0.05` m）平滑降低权重，设为 `0` 时使用硬边界。范围内低于目标高度的手部沿支撑面法向量抬升，每步以 `max_lift_m`（默认 `0.12` m）为上限。修正只改变末端位置，保留姿态、夹爪概率和 `done_prob`。
-
-发生抬升时，`placement_clearance_applied` 日志记录手臂、目标、估计顶部高度、目标净空高度、受影响步数及最大抬升量。`full` 诊断保存 `output/placement_clearance.json` 和 `output/clearance_guarded_ee_actions.npy`。采用 `single_left` 或 `bimanual` 模式时，文件位于对应的 `output/<side>/` 下。
 
 ## 实时运行日志
 

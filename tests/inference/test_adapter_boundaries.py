@@ -44,7 +44,6 @@ def adapter_input(frame_mode="anchor_frame"):
     adapter.arm_mode = "single_right"
     adapter.T_align = np.eye(4)
     adapter.grasp_assist = {}
-    adapter.placement_clearance = {}
     adapter.trajectory_smoothing = {}
     image = np.zeros((480, 640, 3), np.uint8)
     obj = ObjectState(np.eye(4))
@@ -228,7 +227,9 @@ def grasp_assist_settings():
 @pytest.fixture
 def grasp_assist_params(tmp_path):
     params = yaml.safe_load(PARAMS.read_text(encoding="utf-8"))
-    params["tasks_dir"] = str((PARAMS.parent / "tasks").resolve())
+    source_task = PARAMS.parent / params["tasks_dir"] / f"{params['task']}.yaml"
+    (tmp_path / source_task.name).write_bytes(source_task.read_bytes())
+    params["tasks_dir"] = "."
     for name in ("intrinsics_path", "extrinsics_path"):
         params["camera"][name] = str(PARAMS.parent / params["camera"][name])
     return tmp_path / "params.yaml", params
@@ -236,14 +237,19 @@ def grasp_assist_params(tmp_path):
 
 def test_grasp_assist_config_defaults_and_normalization(grasp_assist_params):
     path, params = grasp_assist_params
-    expected_defaults = params["deployment"].pop("grasp_assist")
+    expected_defaults = {
+        "enabled": False,
+        "estimate_volume_center": True,
+        "target_object_key": None,
+        "grasp_threshold": 0.65,
+        "trigger_distance_m": 0.15,
+        "position_gain": 0.8,
+        "max_correction_m": 0.08,
+        "arms": {"right": {}, "left": {}},
+    }
+    assert params["deployment"].pop("grasp_assist") == expected_defaults
     path.write_text(yaml.safe_dump(params), encoding="utf-8")
     assert load_config(path).deployment["grasp_assist"] == expected_defaults
-    assert expected_defaults["enabled"] is False
-    assert expected_defaults["estimate_volume_center"] is True
-    assert expected_defaults["max_approach_step_m"] == 0.003
-    assert expected_defaults["ramp_from_chunk_start"] is True
-    assert expected_defaults["delay_close_for_ramp"] is True
 
     configured = {
         "enabled": True,
@@ -252,59 +258,36 @@ def test_grasp_assist_config_defaults_and_normalization(grasp_assist_params):
         "trigger_distance_m": 1,
         "position_gain": 1,
         "max_correction_m": 0,
-        "target_offset_cam_m": [1, 0, -0.25],
-        "approach_ramp_steps": 0,
-        "max_approach_step_m": 0,
-        "ramp_from_chunk_start": False,
-        "delay_close_for_ramp": False,
-        "hold_steps": 0,
-        "release_ramp_steps": 0,
     }
     params["deployment"]["grasp_assist"] = configured
     path.write_text(yaml.safe_dump(params), encoding="utf-8")
     settings = load_config(path).deployment["grasp_assist"]
     assert settings == (expected_defaults | configured)
     assert settings["estimate_volume_center"] is False
-    for key in (
-        "trigger_distance_m", "position_gain", "max_correction_m", "max_approach_step_m"
-    ):
+    for key in ("trigger_distance_m", "position_gain", "max_correction_m"):
         assert type(settings[key]) is float
-    assert all(type(value) is float for value in settings["target_offset_cam_m"])
 
 
 def test_grasp_assist_arm_overrides_are_validated_and_resolved(grasp_assist_params):
     path, params = grasp_assist_params
     settings = params["deployment"]["grasp_assist"]
-    settings["target_offset_cam_m"] = [0.02, 0, 0]
     settings["arms"] = {
-        "right": {
-            "enabled": True,
-            "max_approach_step_m": 0,
-            "ramp_from_chunk_start": False,
-            "delay_close_for_ramp": True,
-        },
-        "left": {
-            "target_offset_cam_m": [0.04, 0.01, 0],
-            "position_gain": 1,
-            "max_approach_step_m": None,
-            "ramp_from_chunk_start": True,
-            "delay_close_for_ramp": False,
-        },
+        "right": {"enabled": True, "max_correction_m": 0},
+        "left": {"target_object_key": "obj2", "position_gain": 1},
     }
     path.write_text(yaml.safe_dump(params), encoding="utf-8")
     configured = load_config(path, arm_mode="bimanual").deployment["grasp_assist"]
     right = grasp_assist_for_side(configured, "right")
     left = grasp_assist_for_side(configured, "left")
     assert right["enabled"] is True and left["enabled"] is False
-    assert right["target_offset_cam_m"] == [0.02, 0.0, 0.0]
-    assert left["target_offset_cam_m"] == [-0.04, 0.01, 0.0]
+    assert right["target_object_key"] is None
+    assert right["position_gain"] == 0.8
+    assert right["max_correction_m"] == 0.0
+    assert type(right["max_correction_m"]) is float
+    assert left["target_object_key"] == "obj2"
     assert left["position_gain"] == 1.0
-    assert right["max_approach_step_m"] == 0.0
-    assert type(right["max_approach_step_m"]) is float
-    assert left["max_approach_step_m"] is None
-    assert right["ramp_from_chunk_start"] is False and left["ramp_from_chunk_start"] is True
-    assert right["delay_close_for_ramp"] is True and left["delay_close_for_ramp"] is False
-    assert configured["arms"]["left"]["target_offset_cam_m"] == [0.04, 0.01, 0.0]
+    assert type(left["position_gain"]) is float
+    assert left["max_correction_m"] == 0.08
 
     settings["arms"]["left"]["position_gain"] = 2
     path.write_text(yaml.safe_dump(params), encoding="utf-8")
@@ -331,12 +314,6 @@ def test_grasp_assist_arm_overrides_are_validated_and_resolved(grasp_assist_para
         ({"position_gain": False}, "position_gain"),
         ({"max_correction_m": -0.01}, "max_correction_m"),
         ({"max_correction_m": float("nan")}, "max_correction_m"),
-        ({"target_offset_cam_m": [0, 0]}, "target_offset_cam_m"),
-        ({"target_offset_cam_m": [0, 0, float("nan")]}, "target_offset_cam_m"),
-        ({"target_offset_cam_m": [0, 0, "0"]}, "target_offset_cam_m"),
-        ({"approach_ramp_steps": -1}, "approach_ramp_steps"),
-        ({"hold_steps": True}, "hold_steps"),
-        ({"release_ramp_steps": 2.0}, "release_ramp_steps"),
     ],
 )
 def test_invalid_grasp_assist_config(grasp_assist_params, settings, message):
@@ -347,91 +324,87 @@ def test_invalid_grasp_assist_config(grasp_assist_params, settings, message):
         load_config(path)
 
 
+@pytest.mark.parametrize("in_task", [False, True])
 @pytest.mark.parametrize("side", [None, "right", "left"])
 @pytest.mark.parametrize(
     ("key", "value"),
     [
-        ("max_approach_step_m", False),
-        ("max_approach_step_m", -0.001),
-        ("max_approach_step_m", float("nan")),
-        ("max_approach_step_m", float("inf")),
-        ("max_approach_step_m", float("-inf")),
-        ("max_approach_step_m", "0.003"),
-        ("ramp_from_chunk_start", 1),
-        ("ramp_from_chunk_start", "true"),
-        ("delay_close_for_ramp", 0),
-        ("delay_close_for_ramp", None),
+        ("target_offset_cam_m", [0.0, 0.0, 0.0]),
+        ("approach_ramp_steps", 12),
+        ("max_approach_step_m", 0.003),
+        ("ramp_from_chunk_start", True),
+        ("delay_close_for_ramp", True),
+        ("hold_steps", 6),
+        ("release_ramp_steps", 12),
     ],
 )
-def test_invalid_grasp_assist_ramp_setting(grasp_assist_params, side, key, value):
+def test_removed_grasp_assist_keys_are_rejected(grasp_assist_params, in_task, side, key, value):
     path, params = grasp_assist_params
-    settings = params["deployment"]["grasp_assist"]
+    settings = {key: value}
     section = r"deployment\.grasp_assist"
     if side is not None:
-        settings = settings["arms"][side]
+        settings = {"arms": {side: settings}}
         section += rf"\.arms\.{side}"
-    settings[key] = value
+    if in_task:
+        task_path = path.with_name(f"{params['task']}.yaml")
+        task = yaml.safe_load(task_path.read_text(encoding="utf-8"))
+        task["grasp_assist"] = settings
+        task_path.write_text(yaml.safe_dump(task), encoding="utf-8")
+    else:
+        params["deployment"]["grasp_assist"].update(settings)
     path.write_text(yaml.safe_dump(params), encoding="utf-8")
-    with pytest.raises(ValueError, match=rf"{section}\.{key} must be"):
-        load_config(path, arm_mode="bimanual")
+    with pytest.raises(ValueError, match=rf"{section} has unknown settings: {key}"):
+        load_config(path)
 
 
-def test_grasp_assist_ramps_and_holds_with_bounded_correction(grasp_assist_settings):
+def test_grasp_assist_ramps_by_arc_length_and_keeps_correction_after_close(grasp_assist_settings):
     _, prepared, _ = adapter_input()
-    prepared.scene.objects["bread"].T_in_cam[:3, 3] = [0.10, 0.08, 0]
+    scene = prepared.scene
+    scene.objects["bread"].T_in_cam[:3, 3] = [0.05, 0.03, 0.1]
     settings = grasp_assist_settings | {
         "target_object_key": "bread",
-        "approach_ramp_steps": 3,
-        "max_approach_step_m": None,
-        "ramp_from_chunk_start": False,
-        "delay_close_for_ramp": False,
-        "hold_steps": 2,
-        "release_ramp_steps": 2,
-        "max_correction_m": 0.05,
+        "max_correction_m": 0.04,
     }
-    poses = np.tile(np.eye(4), (10, 1, 1))
-    poses[:, 0, 3] = np.arange(10) * 0.01
-    angles = np.arange(10) * 10.0
+    poses = np.tile(np.eye(4), (6, 1, 1))
     poses[:, :3, :3] = Rotation.from_euler(
-        "z", angles[:, None], degrees=True
+        "z", [0, 10, 20, 30, 45, 60], degrees=True
     ).as_matrix()
-    original = poses.copy()
-    grasp = np.array([0.0, 0.0, 0.64, 0.64, 0.65, 0.9, 0.9, 0.9, 0.9, 0.9])
+    poses[:, :3, 3] = [
+        [0.0, 0.0, 0.0],
+        [0.01, 0.0, 0.0],
+        [0.01, 0.03, 0.0],
+        [0.05, 0.03, 0.0],
+        [0.06, 0.04, 0.01],
+        [0.08, 0.02, 0.03],
+    ]
+    grasp = np.array([0.1, 0.2, 0.4, 0.65, 0.9, 0.1])[:, None]
+    original_poses = poses.copy()
+    original_grasp = grasp.copy()
 
     assisted, assisted_grasp, meta = _assist_grasp_poses(
-        poses, grasp, prepared.scene, np.eye(4), settings
+        poses, grasp, scene, np.eye(4), settings
     )
 
-    correction = np.array([0.03, 0.04, 0])
-    np.testing.assert_allclose(meta["correction_cam_m"], correction)
-    assert meta["dist_m"] == pytest.approx(0.10)
-    assert meta["close_idx"] == 4
-    assert meta["effective_close_idx"] == 4
-    assert meta["ramp_start"] == 1
+    assert meta["close_idx"] == 3
+    assert meta["approach_arc_length_m"] == pytest.approx(0.08)
+    assert meta["dist_m"] == pytest.approx(0.1)
+    np.testing.assert_allclose(meta["correction_cam_m"], [0.0, 0.0, 0.04])
+    delta = assisted[:, :3, 3] - poses[:, :3, 3]
+    # Cumulative approach lengths of 0, 0.01, 0.04 and 0.08 m.
+    expected_weights = np.array([0.0, 0.04296875, 0.5, 1.0, 1.0, 1.0])
+    np.testing.assert_allclose(
+        delta, expected_weights[:, None] * [0.0, 0.0, 0.04], atol=1e-12
+    )
+    np.testing.assert_array_equal(assisted[0], poses[0])
+    np.testing.assert_array_equal(assisted[:, :3, :3], poses[:, :3, :3])
+    np.testing.assert_array_equal(poses, original_poses)
     assert assisted_grasp is grasp
-    expected_pos = poses[:, :3, 3].copy()
-    expected_pos[2:4] += np.array([[7 / 27], [20 / 27]]) * correction
-    expected_pos[4:6] = [0.07, 0.04, 0]
-    release_weights = np.array([20 / 27, 7 / 27])
-    expected_pos[6:8] += release_weights[:, None] * [0.02, 0.04, 0]
-    np.testing.assert_allclose(assisted[:, :3, 3], expected_pos)
-    angles[5] = angles[4]
-    angles[6:8] -= 10 * release_weights
-    expected_rot = Rotation.from_euler("z", angles[:, None], degrees=True).as_matrix()
-    np.testing.assert_allclose(assisted[:, :3, :3], expected_rot, atol=1e-12)
-    np.testing.assert_array_equal(assisted[[0, 1, 8, 9]], poses[[0, 1, 8, 9]])
-    np.testing.assert_array_equal(poses, original)
-
-    for horizon in (5, 7):
-        truncated, _, _ = _assist_grasp_poses(
-            poses[:horizon], grasp[:horizon], prepared.scene, np.eye(4), settings
-        )
-        np.testing.assert_allclose(truncated, assisted[:horizon], atol=1e-12)
+    np.testing.assert_array_equal(grasp, original_grasp)
 
 
 @pytest.mark.parametrize(
     ("target_key", "expected_key", "target_ee"),
-    [(None, "plate", [0.03, -0.06, 0.01]), ("bread", "bread", [0.07, 0.0, 0.01])],
+    [(None, "plate", [0.02, -0.06, 0.0]), ("bread", "bread", [0.06, 0.0, 0.0])],
 )
 def test_grasp_assist_target_and_alignment(
     grasp_assist_settings, target_key, expected_key, target_ee
@@ -444,15 +417,10 @@ def test_grasp_assist_target_and_alignment(
     settings = grasp_assist_settings | {
         "target_object_key": target_key,
         "position_gain": 1.0,
-        "target_offset_cam_m": [0.01, 0.0, 0.01],
-        "max_approach_step_m": None,
-        "ramp_from_chunk_start": False,
-        "delay_close_for_ramp": False,
-        "hold_steps": 0,
-        "release_ramp_steps": 1,
     }
     poses = np.tile(np.eye(4), (3, 1, 1))
     poses[0, :2, :2] = [[0, -1], [1, 0]]
+    poses[1:, :3, 3] = [[0.0, 0.0, 0.05], [0.02, 0.0, 0.09]]
     T_align = np.eye(4)
     T_align[:3, :3] = Rotation.from_euler("z", 30, degrees=True).as_matrix()
     T_align[0, 3] = 0.02
@@ -464,11 +432,9 @@ def test_grasp_assist_target_and_alignment(
 
     assert meta["target_object_key"] == expected_key
     assert meta["close_idx"] == 0
+    assert meta["approach_arc_length_m"] == 0.0
     assert assisted_grasp is grasp
-    target_ee = np.asarray(target_ee)
-    np.testing.assert_allclose(
-        assisted[:, :3, 3], [target_ee, target_ee / 2, [0, 0, 0]], atol=1e-12
-    )
+    np.testing.assert_allclose(assisted[:, :3, 3], poses[:, :3, 3] + target_ee, atol=1e-12)
     np.testing.assert_array_equal(assisted[:, :3, :3], poses[:, :3, :3])
 
 
@@ -502,11 +468,9 @@ def test_grasp_assist_uses_volume_center_for_target_and_nearest_object(
         bread.grasp_center_local = np.asarray(center_local, dtype=np.float32)
     bread.grasp_center_info = {"method": "local_support_half_top"}
     scene.objects["plate"].T_in_cam[:3, 3] = [0.04, 0.0, 0.0]
-    offset = np.array([0.01, 0.0, 0.01])
     settings = grasp_assist_settings | {
         "estimate_volume_center": estimate,
         "target_object_key": target_key,
-        "target_offset_cam_m": offset.tolist(),
     }
 
     grasp = [0.9]
@@ -514,17 +478,13 @@ def test_grasp_assist_uses_volume_center_for_target_and_nearest_object(
         np.eye(4)[None], grasp, scene, np.eye(4), settings
     )
 
-    target_hand = expected_center + offset
     assert meta["target_object_key"] == expected_key
     assert meta["volume_center_used"] is used
     assert meta["volume_center_info"] == (bread.grasp_center_info if used else None)
-    assert meta["ramp_start"] == meta["effective_close_idx"] == 0
-    assert meta["reached_target"] is True
-    assert meta["grasp_delayed"] is False
     assert assisted_grasp is grasp
-    np.testing.assert_allclose(meta["target_hand_pos_cam_m"], target_hand, atol=1e-8)
+    np.testing.assert_allclose(meta["target_hand_pos_cam_m"], expected_center, atol=1e-8)
     np.testing.assert_allclose(
-        assisted[0, :3, 3], settings["position_gain"] * target_hand, atol=1e-8
+        assisted[0, :3, 3], settings["position_gain"] * np.asarray(expected_center), atol=1e-8
     )
 
 
@@ -590,202 +550,28 @@ def test_grasp_assist_skips_unusable_geometry(grasp_assist_settings, invalid):
     assert grasp == [0.9]
 
 
-def test_grasp_assist_truncated_approach_ramp_progresses_before_close(
-    grasp_assist_settings,
-):
+@pytest.mark.parametrize("motion", [0.0, 1e-5])
+def test_grasp_assist_near_stationary_approach_uses_step_progress(grasp_assist_settings, motion):
     _, prepared, _ = adapter_input()
-    prepared.scene.objects["bread"].T_in_cam[:3, 3] = [0.06, 0.0, 0.0]
-    settings = grasp_assist_settings | {
-        "target_object_key": "bread",
-        "position_gain": 1.0,
-        "approach_ramp_steps": 12,
-        "max_approach_step_m": None,
-        "ramp_from_chunk_start": False,
-        "delay_close_for_ramp": False,
-        "hold_steps": 0,
-        "release_ramp_steps": 0,
-    }
-    poses = np.tile(np.eye(4), (4, 1, 1))
-    grasp = np.array([0.0, 0.9, 0.9, 0.9])
-
-    assisted, assisted_grasp, meta = _assist_grasp_poses(
-        poses, grasp, prepared.scene, np.eye(4), settings
-    )
-
-    assert meta["close_idx"] == 1
-    assert meta["effective_close_idx"] == 1
-    assert meta["grasp_delayed"] is False
-    assert assisted_grasp is grasp
-    np.testing.assert_allclose(assisted[:, 0, 3], [0.03, 0.06, 0.0, 0.0], atol=1e-12)
-
-
-def test_grasp_assist_caps_added_approach_step(grasp_assist_settings):
-    _, prepared, _ = adapter_input()
-    prepared.scene.objects["bread"].T_in_cam[0, 3] = 0.10
+    scene = prepared.scene
+    scene.objects["bread"].T_in_cam[:3, 3] = [5 * motion, 0.0, 0.06]
     settings = grasp_assist_settings | {"target_object_key": "bread", "position_gain": 1.0}
-    poses = np.tile(np.eye(4), (50, 1, 1))
-    close_idx = 45
-    grasp = np.zeros(len(poses))
-    grasp[close_idx:] = 0.9
-
-    assisted, assisted_grasp, meta = _assist_grasp_poses(
-        poses, grasp, prepared.scene, np.eye(4), settings
-    )
-
-    assert meta["ramp_start"] == 0
-    assert meta["required_ramp_steps"] == 40
-    assert meta["ramp_steps"] == meta["effective_close_idx"] == close_idx
-    assert meta["reached_target"] is True and meta["grasp_delayed"] is False
-    assert assisted_grasp is grasp
-    np.testing.assert_array_equal(assisted[0], poses[0])
-    np.testing.assert_allclose(assisted[close_idx, :3, 3], [0.08, 0.0, 0.0], atol=1e-12)
-    correction = assisted[: close_idx + 1, :3, 3] - poses[: close_idx + 1, :3, 3]
-    step_sizes = np.linalg.norm(np.diff(correction, axis=0), axis=1)
-    assert meta["max_added_step_m"] <= 0.003
-    assert np.max(step_sizes) <= 0.003 + 1e-12
-    assert meta["max_added_step_m"] == pytest.approx(np.max(step_sizes), abs=1e-12)
-
-
-def test_grasp_assist_delays_closure_and_shifts_lift(grasp_assist_settings):
-    _, prepared, _ = adapter_input()
-    prepared.scene.objects["bread"].T_in_cam[0, 3] = 0.073
-    settings = grasp_assist_settings | {
-        "target_object_key": "bread",
-        "position_gain": 1.0,
-        "hold_steps": 1,
-        "release_ramp_steps": 2,
-    }
-    poses = np.tile(np.eye(4), (50, 1, 1))
-    close_idx = 11
-    lift = np.arange(1, len(poses) - close_idx)
-    poses[close_idx + 1 :, 2, 3] = lift * 0.005
-    poses[close_idx + 1 :, :3, :3] = Rotation.from_euler("z", lift, degrees=True).as_matrix()
-    grasp = np.full((len(poses), 1), 0.63, dtype=np.float32)
-    grasp[close_idx:, 0] = np.linspace(0.9, 0.98, len(poses) - close_idx)
-    original_poses = poses.copy()
-    original_grasp = grasp.copy()
-
-    assisted, assisted_grasp, meta = _assist_grasp_poses(
-        poses, grasp, prepared.scene, np.eye(4), settings
-    )
-
-    effective_close = meta["effective_close_idx"]
-    assert meta["ramp_start"] == 0
-    assert effective_close == meta["required_ramp_steps"] == 37
-    assert effective_close > close_idx == meta["close_idx"]
-    assert meta["reached_target"] is True and meta["grasp_delayed"] is True
-    assert meta["max_added_step_m"] <= 0.003
-    waiting = assisted[close_idx : effective_close + 1]
-    np.testing.assert_array_equal(waiting[:, 2, 3], 0.0)
-    np.testing.assert_array_equal(
-        waiting[:, :3, :3],
-        np.broadcast_to(poses[close_idx, :3, :3], waiting[:, :3, :3].shape),
-    )
-    np.testing.assert_allclose(assisted[effective_close, :3, 3], [0.073, 0.0, 0.0])
-    shift = effective_close - close_idx
-    expected_tail = poses[close_idx + 1 : len(poses) - shift].copy()
-    expected_tail[:2, 0, 3] += 0.073 * np.array([20 / 27, 7 / 27])
-    np.testing.assert_allclose(assisted[effective_close + 1 :], expected_tail, atol=1e-12)
-    assert assisted_grasp is not grasp
-    assert assisted_grasp.shape == grasp.shape and assisted_grasp.dtype == grasp.dtype
-    assert np.all(assisted_grasp[:effective_close] < settings["grasp_threshold"])
-    np.testing.assert_allclose(assisted_grasp[close_idx:effective_close], 0.60)
-    np.testing.assert_array_equal(
-        assisted_grasp[effective_close:], grasp[close_idx : len(poses) - shift]
-    )
-    np.testing.assert_array_equal(poses, original_poses)
-    np.testing.assert_array_equal(grasp, original_grasp)
-
-
-@pytest.mark.parametrize("max_step", [0.001, 5e-324])
-def test_grasp_assist_suppresses_close_when_chunk_is_too_short(
-    grasp_assist_settings, max_step
-):
-    _, prepared, _ = adapter_input()
-    prepared.scene.objects["bread"].T_in_cam[0, 3] = 0.08
-    settings = grasp_assist_settings | {
-        "target_object_key": "bread",
-        "position_gain": 1.0,
-        "max_approach_step_m": max_step,
-    }
-    poses = np.tile(np.eye(4), (50, 1, 1))
-    close_idx = 11
-    poses[close_idx + 1 :, 2, 3] = 0.05
-    grasp = [0.3] * close_idx + [0.9] * (len(poses) - close_idx)
-    grasp[-1] = 0.1
-
-    assisted, assisted_grasp, meta = _assist_grasp_poses(
-        poses, grasp, prepared.scene, np.eye(4), settings
-    )
-
-    assert meta["required_ramp_steps"] > len(poses)
-    assert meta["ramp_start"] == 0 and meta["ramp_steps"] == len(poses)
-    assert meta["effective_close_idx"] is None
-    assert meta["reached_target"] is False and meta["grasp_delayed"] is True
-    assert meta["max_added_step_m"] <= max_step
-    np.testing.assert_array_equal(assisted[:, 2, 3], 0.0)
-    assert np.all(np.abs(np.diff(assisted[:, 0, 3])) <= max_step)
-    assert assisted[-1, 0, 3] < 0.08
-    assert assisted_grasp.dtype == np.float64 and assisted_grasp.shape == (len(poses),)
-    assert np.all(assisted_grasp < settings["grasp_threshold"])
-    assert assisted_grasp[-1] == 0.1 and grasp[close_idx] == 0.9
-
-
-def test_grasp_assist_stays_at_ramp_end_if_closure_cannot_fit(grasp_assist_settings):
-    _, prepared, _ = adapter_input()
-    prepared.scene.objects["bread"].T_in_cam[0, 3] = 0.004
-    settings = grasp_assist_settings | {
-        "target_object_key": "bread", "position_gain": 1.0, "approach_ramp_steps": 0
-    }
     poses = np.tile(np.eye(4), (4, 1, 1))
-    grasp = np.ones(len(poses), dtype=np.int64)
+    poses[:, 0, 3] = [0.0, motion, 5 * motion, 0.01]
+    grasp = np.array([0.1, 0.2, 0.9, 0.1])
 
     assisted, assisted_grasp, meta = _assist_grasp_poses(
-        poses, grasp, prepared.scene, np.eye(4), settings
+        poses, grasp, scene, np.eye(4), settings
     )
 
-    assert meta["required_ramp_steps"] == 2
-    assert meta["effective_close_idx"] is None
-    assert meta["reached_target"] is False
-    np.testing.assert_allclose(assisted[:, 0, 3], [0.0, 0.002, 0.004, 0.004])
-    assert assisted_grasp.dtype == np.float64
-    np.testing.assert_array_equal(assisted_grasp, 0.0)
+    assert meta["close_idx"] == 2
+    assert meta["approach_arc_length_m"] == pytest.approx(5 * motion)
+    np.testing.assert_allclose(assisted[:, 2, 3], [0.0, 0.03, 0.06, 0.06])
+    np.testing.assert_array_equal(assisted[:, :2, 3], poses[:, :2, 3])
+    assert assisted_grasp is grasp
 
 
-def test_grasp_assist_continues_from_measured_position_across_chunks(grasp_assist_settings):
-    _, prepared, _ = adapter_input()
-    prepared.scene.objects["bread"].T_in_cam[0, 3] = 0.08
-    settings = grasp_assist_settings | {"target_object_key": "bread", "position_gain": 1.0}
-    first_poses = np.tile(np.eye(4), (50, 1, 1))
-    first_grasp = np.zeros(len(first_poses))
-    first_grasp[41:] = 0.9
-    first, _, first_meta = _assist_grasp_poses(
-        first_poses, first_grasp, prepared.scene, np.eye(4), settings
-    )
-    second_poses = first_poses.copy()
-    consumed_steps = 13
-    second_poses[:, 0, 3] = first[consumed_steps, 0, 3]
-    second_grasp = np.zeros(len(second_poses))
-    second_grasp[28:] = 0.9
-    second, _, second_meta = _assist_grasp_poses(
-        second_poses, second_grasp, prepared.scene, np.eye(4), settings
-    )
-
-    assert first_meta["ramp_start"] == second_meta["ramp_start"] == 0
-    assert first_meta["close_idx"] == 41 and second_meta["close_idx"] == 28
-    assert first_meta["reached_target"] is True and second_meta["reached_target"] is True
-    assert second[0, 0, 3] == first[consumed_steps, 0, 3] > 0
-    second_close = second_meta["effective_close_idx"]
-    positions = np.concatenate((first[:consumed_steps, 0, 3], second[: second_close + 1, 0, 3]))
-    steps = np.diff(positions)
-    assert np.all((steps > 0.0) & (steps <= 0.003 + 1e-12))
-    assert positions[-1] == pytest.approx(0.08)
-
-
-@pytest.mark.parametrize("legacy", [True, False])
-def test_adapter_traces_grasp_assist_after_smoothing(
-    grasp_assist_settings, monkeypatch, caplog, legacy
-):
+def test_adapter_traces_grasp_assist_after_smoothing(grasp_assist_settings, monkeypatch, caplog):
     adapter, prepared, grasp = adapter_input()
     target = np.eye(4, dtype=np.float32)
     target[0, 3] = 0.04
@@ -795,16 +581,7 @@ def test_adapter_traces_grasp_assist_after_smoothing(
     adapter.grasp_assist = grasp_assist_settings | {
         "target_object_key": "bread",
         "position_gain": 1.0,
-        "approach_ramp_steps": 12,
-        "hold_steps": 0,
-        "release_ramp_steps": 0,
     }
-    if legacy:
-        adapter.grasp_assist.update(
-            max_approach_step_m=None,
-            ramp_from_chunk_start=False,
-            delay_close_for_ramp=False,
-        )
     adapter.trajectory_smoothing = {"enabled": True, "alpha_pos": 0.5, "alpha_rot": 0.0}
     adapter.policy.prepare_image.return_value = torch.zeros((1, 3, 1, 1))
     trace = Mock()
@@ -835,20 +612,9 @@ def test_adapter_traces_grasp_assist_after_smoothing(
     assert meta["target_object_key"] == "bread"
     assert meta["close_idx"] == 1
     assert meta["dist_m"] == pytest.approx(0.07, abs=1e-6)
-    effective_close = meta["effective_close_idx"]
-    if legacy:
-        assert effective_close == 1
-        assert meta["grasp_delayed"] is False
-        np.testing.assert_allclose(assisted[:3, 0], [0.055, 0.10, 0.035], atol=1e-6)
-        np.testing.assert_array_equal(actions[:, -1], grasp[:, 0])
-    else:
-        assert effective_close == meta["required_ramp_steps"] > meta["close_idx"]
-        assert meta["grasp_delayed"] is True
-        assert assisted[0, 0] == smoothed[0, 0]
-        assert assisted[effective_close, 0] == pytest.approx(0.10)
-        assert np.all(actions[:effective_close, -1] < grasp_assist_settings["grasp_threshold"])
-        assert actions[effective_close, -1] == grasp[1, 0]
-    assert f"effective_close_step={effective_close} ramp=0..{effective_close}" in caplog.text
-    assert f"max_added_step_m={meta['max_added_step_m']:.4f}" in caplog.text
-    assert f"grasp_delayed={not legacy}" in caplog.text
+    assert meta["approach_arc_length_m"] == pytest.approx(0.01, abs=1e-6)
+    np.testing.assert_allclose(assisted[:3, 0], [0.02, 0.10, 0.105], atol=1e-6)
+    np.testing.assert_allclose(assisted[1:, 0] - smoothed[1:, 0], 0.07, atol=1e-6)
+    np.testing.assert_array_equal(assisted[:, 3:], smoothed[:, 3:])
+    assert "close_step=1 approach_arc_length_m=0.0100 dist_m=0.0700" in caplog.text
     record_done.assert_called_once_with(0.2, None)

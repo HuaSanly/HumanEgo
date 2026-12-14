@@ -85,7 +85,7 @@ class ScaffoldTests(unittest.TestCase):
             base = self.make_complete_config(directory)
             params = yaml.safe_load(base.source.read_text())
             params["deployment"]["grasp_assist"]["arms"]["right"] = {
-                "ramp_from_chunk_start": False,
+                "estimate_volume_center": False,
             }
             base.source.write_text(yaml.safe_dump(params))
             task = yaml.safe_load(base.task_source.read_text())
@@ -96,10 +96,10 @@ class ScaffoldTests(unittest.TestCase):
                 grasp_assist={
                     "enabled": True,
                     "target_object_key": "obj2",
-                    "max_approach_step_m": None,
+                    "trigger_distance_m": 0.2,
                     "arms": {
-                        "right": {"max_approach_step_m": 0.002},
-                        "left": {"delay_close_for_ramp": False},
+                        "right": {"max_correction_m": 0.04},
+                        "left": {"position_gain": 0.5},
                     },
                 },
                 noise_seed=42,
@@ -120,16 +120,27 @@ class ScaffoldTests(unittest.TestCase):
                 base.deployment["grasp_assist"] | {
                     "enabled": True,
                     "target_object_key": "obj2",
-                    "max_approach_step_m": None,
+                    "trigger_distance_m": 0.2,
                     "arms": {
                         "right": {
-                            "ramp_from_chunk_start": False,
-                            "max_approach_step_m": 0.002,
+                            "estimate_volume_center": False,
+                            "max_correction_m": 0.04,
                         },
-                        "left": {"delay_close_for_ramp": False},
+                        "left": {"position_gain": 0.5},
                     },
                 },
             )
+
+    def test_params_reject_removed_placement_clearance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.make_complete_config(directory)
+            params = yaml.safe_load(config.source.read_text())
+            params["deployment"]["placement_clearance"] = None
+            config.source.write_text(yaml.safe_dump(params))
+            with self.assertRaisesRegex(
+                ValueError, r"deployment\.placement_clearance has been removed"
+            ):
+                load_config(config.source)
 
     def test_invalid_task_name_and_missing_task_file(self):
         for name in ("../escape", "a/b", "", 7):
@@ -152,6 +163,10 @@ class ScaffoldTests(unittest.TestCase):
                     "missing required task keys: anchor_key, object_prompts",
                 ),
                 (valid | {"typo": 1}, "unknown task keys: typo"),
+                (
+                    valid | {"placement_clearance": {"enabled": False}},
+                    "unknown task keys: placement_clearance",
+                ),
                 (
                     valid | {"name": "serve_bread"},
                     "task name 'serve_bread' must match 'pick_cube'",

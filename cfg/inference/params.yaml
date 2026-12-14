@@ -134,25 +134,6 @@ deployment:
     trigger_distance_m: 0.15
     position_gain: 0.8
     max_correction_m: 0.08
-    target_offset_cam_m: [0.0, 0.0, 0.0]  # shared offset, symmetric across arms
-    approach_ramp_steps: 12
-    max_approach_step_m: 0.003  # meters of added approach correction per step, null or 0 disables
-    ramp_from_chunk_start: true  # start ramping at the first step with zero correction
-    delay_close_for_ramp: true  # delay or suppress closure if the approach needs more steps
-    hold_steps: 6
-    release_ramp_steps: 12
-    arms:  # explicit offsets use the real left rectified optical frame
-      right: {}
-      left: {}
-  placement_clearance:
-    enabled: false
-    target_object_key: null  # null uses scene.model_anchor_key (obj1 for pick_cube)
-    clearance_above_top_m: 0.04  # clearance above the estimated target top
-    min_height_m: 0.0  # absolute height floor above the support plane
-    horizontal_margin_m: 0.06  # extend the target radius for the gripper envelope
-    horizontal_blend_m: 0.05  # transition outside the extended radius, 0 for a hard boundary
-    max_lift_m: 0.12  # maximum added height per predicted pose, in meters
-    require_closed_gripper: true  # require measured grasp > 0.5
     arms:
       right: {}
       left: {}

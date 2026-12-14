@@ -281,14 +281,14 @@ def test_bimanual_observation_parses_both_arms_and_validates_inactive_state(acti
         observation_from_batch(batch, "bimanual")
 
 
-def test_mirrored_decode_grasp_offsets_and_done_in_action_reply(monkeypatch, tmp_path):
+def test_mirrored_decode_grasp_assist_and_done_in_action_reply(monkeypatch, tmp_path):
     adapter, single, grasp = adapter_input("camera_frame")
     adapter.arm_mode = "bimanual"
     prediction, _ = adapter.policy.infer.return_value
     pos, rot, _ = prediction["right"]
     pos[:] = [0.07, 0.02, 0.8]
     rot[:] = Rotation.from_euler("xyz", [0.3, -0.5, 0.4]).as_matrix()[:, :2].reshape(6)
-    grasp[0] = 0.9
+    grasp[2] = 0.9
     adapter.policy.pos_mean = np.zeros(3)
     adapter.policy.pos_std = np.ones(3)
     adapter.policy.decode_ee_in_cam.side_effect = lambda *args: ICTPolicy.decode_ee_in_cam(
@@ -300,10 +300,6 @@ def test_mirrored_decode_grasp_offsets_and_done_in_action_reply(monkeypatch, tmp
     adapter.trajectory_smoothing = {"enabled": True, "alpha_pos": 0.5, "alpha_rot": 0.5}
     adapter.grasp_assist = load_config(PARAMS).deployment["grasp_assist"] | {
         "enabled": True, "target_object_key": "bread", "position_gain": 1.0,
-        "max_correction_m": 0.2, "target_offset_cam_m": [0.02, 0.0, 0.0],
-        "max_approach_step_m": None,
-        "ramp_from_chunk_start": False,
-        "delay_close_for_ramp": False,
     }
     single.scene.objects["bread"].T_in_cam[:3, 3] = [0.1, 0.02, 0.8]
     single.scene.hand_in_cam[:] = pose(0.01)
@@ -334,7 +330,7 @@ def test_mirrored_decode_grasp_offsets_and_done_in_action_reply(monkeypatch, tmp
     assert actions.shape == (50, 20) and actions.dtype == np.float32
     signs = [-1, 1, 1, 1, -1, -1, 1, -1, 1, 1]
     np.testing.assert_allclose(actions[:, 10:], actions[:, :10] * signs, atol=1e-7)
-    assert actions[0, 0] == pytest.approx(0.12)
+    np.testing.assert_allclose(actions[[0, 2, 3], 0], [0.04, 0.1, 0.10375], atol=1e-7)
     np.testing.assert_array_equal(actions[:, 9], grasp[:, 0])
     assert adapter.policy.compute_anchor_uv.call_args.args[1] is prepared.Ks["left"]
     path = trace_path(tmp_path, request) / "input/arm_active.npy"
@@ -363,9 +359,9 @@ def test_mirrored_decode_grasp_offsets_and_done_in_action_reply(monkeypatch, tmp
     left_only = worker._execute(request).body
     np.testing.assert_array_equal(left_only["canonical_actions"], actions[:, 10:])
     assert left_only["done_prob"] == 0.3 and "done_prob_by_side" not in left_only
-    adapter.grasp_assist["arms"]["left"]["target_offset_cam_m"] = [0.04, 0.0, 0.0]
+    adapter.grasp_assist["arms"]["left"]["position_gain"] = 0.5
     override = adapter.predict_action_chunk(prepared).numpy()
-    assert override[0, 0, 0] == pytest.approx(-0.06)
+    assert override[0, 2, 0] == pytest.approx(-0.08125)
 
 
 def test_single_left_decodes_and_smooths_with_mirrored_alignment():

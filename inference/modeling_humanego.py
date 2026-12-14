@@ -1,9 +1,7 @@
 """Native serving adapter; all neural inference remains in the original ICTPolicy."""
 
 import logging
-import math
 import time
-from fractions import Fraction
 
 import numpy as np
 import torch
@@ -11,13 +9,7 @@ from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.inference import ChunkPolicySpec, ExecutionMode
 from scipy.spatial.transform import Rotation, Slerp
 
-from .config import (
-    ARM_SIDES,
-    InferenceConfig,
-    _is_finite_number,
-    grasp_assist_for_side,
-    placement_clearance_for_side,
-)
+from .config import ARM_SIDES, InferenceConfig, grasp_assist_for_side
 from .configuration_humanego import HumanEgoConfig
 from .data_types import PreparedObservation
 from .diagnostics import current_trace
@@ -29,7 +21,6 @@ logger = logging.getLogger(__name__)
 
 
 def _smoothstep(u):
-    # A chunk can run past the ramp when its remaining steps cannot fit the hold.
     u = np.clip(u, 0.0, 1.0)
     return u * u * (3.0 - 2.0 * u)
 
@@ -88,11 +79,8 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
     ):
         return poses, grasp, None
 
-    obj_center_cam, volume_center_used = _object_grasp_center_cam(
+    target_hand_pos, volume_center_used = _object_grasp_center_cam(
         obj, estimate_volume_center
-    )
-    target_hand_pos = obj_center_cam + np.asarray(
-        settings["target_offset_cam_m"], dtype=np.float64
     )
     T_align = np.asarray(T_align, dtype=np.float64)
     target_hand = close_pose @ T_align
@@ -107,144 +95,29 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
     max_correction = settings["max_correction_m"]
     if corr_norm > max_correction:
         correction *= max_correction / corr_norm
-        corr_norm = float(np.linalg.norm(correction))
 
-    min_ramp_steps = settings["approach_ramp_steps"]
-    max_step = settings.get("max_approach_step_m")
-    required_ramp_steps = min_ramp_steps
-    if max_step is not None and max_step > 0 and corr_norm > 0:
-        peak_step = 1.5 * corr_norm
-        step_count = peak_step / max_step
-        # A positive finite limit can still make the float ratio overflow.
-        speed_steps = (
-            math.ceil(step_count)
-            if math.isfinite(step_count)
-            else math.ceil(Fraction(peak_step) / Fraction(max_step))
-        )
-        required_ramp_steps = max(min_ramp_steps, speed_steps)
-
-    horizon = len(poses)
-    hold_steps = settings["hold_steps"]
-    delay_close_for_ramp = settings.get("delay_close_for_ramp", True)
-    if horizon == 1:
-        ramp_start = 0
-        effective_close_idx = 0
+    assisted = poses.copy()
+    if close_idx == 0:
+        assisted[:, :3, 3] += correction
+        approach_arc_length_m = 0.0
     else:
-        ramp_from_chunk_start = settings.get("ramp_from_chunk_start", True)
-        ramp_start = (
-            0 if ramp_from_chunk_start else max(0, close_idx - required_ramp_steps)
+        seg_lengths = np.linalg.norm(
+            np.diff(poses[: close_idx + 1, :3, 3], axis=0), axis=1
         )
-        available_steps = close_idx - ramp_start
-        if available_steps >= required_ramp_steps or not delay_close_for_ramp:
-            effective_close_idx = close_idx
+        cum_lengths = np.concatenate(([0.0], np.cumsum(seg_lengths)))
+        approach_arc_length_m = float(cum_lengths[-1])
+        if approach_arc_length_m > 1e-4:
+            progress = cum_lengths / approach_arc_length_m
         else:
-            min_tail = min(max(1, min(hold_steps, 4)), horizon)
-            max_close_idx = max(close_idx, horizon - min_tail)
-            desired_close_idx = ramp_start + required_ramp_steps
-            effective_close_idx = (
-                desired_close_idx if desired_close_idx <= max_close_idx else None
-            )
-    reached_target = effective_close_idx is not None
-
-    shift = (effective_close_idx - close_idx) if reached_target else 0
-    base_poses = poses
-    if not reached_target:
-        base_poses = poses.copy()
-        base_poses[close_idx + 1 :] = close_pose
-    elif shift > 0:
-        base_poses = poses.copy()
-        base_poses[close_idx + 1 : effective_close_idx + 1] = close_pose
-        tail_len = horizon - (effective_close_idx + 1)
-        if tail_len > 0:
-            base_poses[effective_close_idx + 1 :] = poses[
-                close_idx + 1 : close_idx + 1 + tail_len
-            ]
-
-    assisted = base_poses.copy()
-    base_rotations = base_poses[:, :3, :3]
-    if not reached_target:
-        ramp_len = horizon - ramp_start
-        # The reciprocal also works when the step count exceeds the float range.
-        progress = np.arange(ramp_len, dtype=np.float64) * (1 / required_ramp_steps)
+            progress = np.arange(close_idx + 1, dtype=np.float64) / close_idx
         weights = _smoothstep(progress)
-        assisted[ramp_start:, :3, 3] += weights[:, None] * correction
-        max_added_step_m = (
-            float(np.max(np.diff(weights)) * corr_norm) if ramp_len > 1 else 0.0
-        )
-    else:
-        if ramp_start < effective_close_idx:
-            span = effective_close_idx - ramp_start
-            if (
-                not delay_close_for_ramp
-                and ramp_start == 0
-                and effective_close_idx < required_ramp_steps
-            ):
-                progress = np.arange(1, span + 1, dtype=np.float64) / (span + 1)
-            else:
-                progress = np.arange(span, dtype=np.float64) / span
-            weights = _smoothstep(progress)
-            assisted[ramp_start:effective_close_idx, :3, 3] += (
-                weights[:, None] * correction
-            )
-            full_weights = np.append(weights, 1.0)
-            max_added_step_m = float(np.max(np.diff(full_weights)) * corr_norm)
-        else:
-            max_added_step_m = corr_norm
+        assisted[: close_idx + 1, :3, 3] += weights[:, None] * correction
+        assisted[close_idx + 1 :, :3, 3] += correction
 
-        hold_end = min(horizon, effective_close_idx + max(1, hold_steps))
-        assisted[effective_close_idx:hold_end, :3, 3] = close_pos + correction
-        if hold_steps:
-            assisted[effective_close_idx:hold_end, :3, :3] = close_pose[:3, :3]
-
-        release_steps = settings["release_ramp_steps"]
-        release_count = min(release_steps, horizon - hold_end)
-        if release_count:
-            last_hold = hold_end - 1
-            release = slice(hold_end, hold_end + release_count)
-            progress = np.array(
-                [offset / (release_steps + 1) for offset in range(1, release_count + 1)]
-            )
-            weights = (1.0 - _smoothstep(progress))[:, None]
-            pos_residual = assisted[last_hold, :3, 3] - base_poses[last_hold, :3, 3]
-            assisted[release, :3, 3] += weights * pos_residual
-            if hold_steps:
-                rot_residual = base_rotations[last_hold].T @ assisted[last_hold, :3, :3]
-                rotvec = Rotation.from_matrix(rot_residual).as_rotvec()
-                assisted[release, :3, :3] = base_rotations[release] @ Rotation.from_rotvec(
-                    weights * rotvec
-                ).as_matrix()
-
-    assisted_grasp = grasp
-    grasp_delayed = not reached_target or shift > 0
-    if grasp_delayed:
-        grasp_arr = np.asarray(grasp)
-        grasp_flat = grasp_arr.reshape(-1).astype(np.float64, copy=True)
-        pre_val = float(grasp_flat[close_idx - 1]) if close_idx > 0 else 0.0
-        suppressed = max(0.0, min(pre_val, settings["grasp_threshold"] - 0.05))
-        if not reached_target:
-            grasp_flat[close_idx:] = np.minimum(grasp_flat[close_idx:], suppressed)
-        else:
-            shifted = grasp_flat.copy()
-            shifted[close_idx:effective_close_idx] = suppressed
-            shifted[effective_close_idx:] = grasp_flat[close_idx : horizon - shift]
-            grasp_flat = shifted
-        dtype = np.float64
-        if isinstance(grasp, np.ndarray) and np.issubdtype(grasp.dtype, np.floating):
-            dtype = grasp.dtype
-        assisted_grasp = grasp_flat.reshape(grasp_arr.shape).astype(dtype, copy=False)
-
-    return assisted, assisted_grasp, {
+    return assisted, grasp, {
         "target_object_key": target_key,
         "close_idx": close_idx,
-        "effective_close_idx": effective_close_idx,
-        "ramp_start": ramp_start,
-        "ramp_steps": (
-            effective_close_idx - ramp_start if reached_target else horizon - ramp_start
-        ),
-        "required_ramp_steps": required_ramp_steps,
-        "reached_target": reached_target,
-        "grasp_delayed": grasp_delayed,
-        "max_added_step_m": max_added_step_m,
+        "approach_arc_length_m": approach_arc_length_m,
         "dist_m": dist_m,
         "correction_cam_m": correction.tolist(),
         "volume_center_used": volume_center_used,
@@ -252,97 +125,6 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
         "volume_center_info": getattr(obj, "grasp_center_info", None)
         if volume_center_used
         else None,
-    }
-
-
-def _guard_placement_clearance(poses, scene, T_align, settings):
-    """Lift the hand over the placement target along its support-plane normal."""
-    if not (
-        settings.get("enabled", False) is True
-        and scene.latched_object is not None
-        and (not settings.get("require_closed_gripper", True) or scene.gripper > 0.5)
-        and scene.objects
-    ):
-        return poses, None
-
-    target_key = settings["target_object_key"] or scene.model_anchor_key
-    if target_key == scene.latched_object:
-        return poses, None
-    obj = scene.objects.get(target_key)
-    info = getattr(obj, "grasp_center_info", None)
-    if not isinstance(info, dict):
-        return poses, None
-    h_top_m = info.get("h_top_m")
-    intercept = info.get("support_intercept_m")
-    if not (_is_finite_number(h_top_m) and h_top_m > 0 and _is_finite_number(intercept)):
-        return poses, None
-    try:
-        normal = np.asarray(info.get("support_normal_cam"))
-    except (TypeError, ValueError):
-        return poses, None
-    if normal.shape != (3,) or normal.dtype.kind not in "fiu" or not np.isfinite(normal).all():
-        return poses, None
-    normal = normal.astype(np.float64, copy=False)
-    normal_length = np.linalg.norm(normal)
-    if not 0.99 <= normal_length <= 1.01:
-        return poses, None
-    normal = normal / normal_length
-
-    obj_center_cam = np.asarray(obj.T_in_cam[:3, 3], dtype=np.float64)
-    T_align = np.asarray(T_align, dtype=np.float64)
-    if not (
-        settings["max_lift_m"] > 0
-        and len(poses)
-        and np.isfinite(poses).all()
-        and np.isfinite(obj_center_cam).all()
-        and T_align.shape == (4, 4)
-        and np.isfinite(T_align).all()
-    ):
-        return poses, None
-
-    min_surface_height_m = max(
-        float(h_top_m) + settings["clearance_above_top_m"], settings["min_height_m"]
-    )
-    obj_radius_m = info.get("horiz_radius_m")
-    if not (_is_finite_number(obj_radius_m) and obj_radius_m >= 0):
-        width_m = info.get("w_min_m")
-        obj_radius_m = 0.5 * width_m if _is_finite_number(width_m) and width_m >= 0 else 0.0
-    inner_radius_m = obj_radius_m + settings["horizontal_margin_m"]
-    blend_m = settings["horizontal_blend_m"]
-    outer_radius_m = inner_radius_m + blend_m
-    if not (math.isfinite(min_surface_height_m) and math.isfinite(outer_radius_m)):
-        return poses, None
-
-    hand_positions = poses[:, :3, :3] @ T_align[:3, 3] + poses[:, :3, 3]
-    heights = hand_positions @ normal + intercept
-    rel = hand_positions - obj_center_cam
-    rel_horiz = rel - (rel @ normal)[:, None] * normal
-    horiz_dist = np.linalg.norm(rel_horiz, axis=1)
-    if not (np.isfinite(heights).all() and np.isfinite(horiz_dist).all()):
-        return poses, None
-    if blend_m > 0:
-        weights = _smoothstep((outer_radius_m - horiz_dist) / blend_m)
-    else:
-        weights = (horiz_dist <= inner_radius_m).astype(np.float64)
-    deficit = np.maximum(0.0, min_surface_height_m - heights)
-    lifts = np.minimum(weights * deficit, settings["max_lift_m"])
-    max_lift = float(np.max(lifts))
-    if not math.isfinite(max_lift) or max_lift <= 1e-9:
-        return poses, None
-
-    guarded = poses.copy()
-    guarded[:, :3, 3] = poses[:, :3, 3] + lifts[:, None] * normal
-    affected = lifts > 1e-9
-    return guarded, {
-        "target_object_key": target_key,
-        "h_top_m": float(h_top_m),
-        "min_surface_height_m": float(min_surface_height_m),
-        "obj_horiz_radius_m": float(obj_radius_m),
-        "inner_radius_m": float(inner_radius_m),
-        "affected_steps": int(np.count_nonzero(affected)),
-        "max_lift_m": max_lift,
-        "min_input_height_m": float(np.min(heights[affected])),
-        "min_guarded_height_m": float(np.min((heights + lifts)[affected])),
     }
 
 
@@ -427,7 +209,6 @@ class HumanEgoPolicy(PreTrainedPolicy):
         )
         self.arm_mode = serving_config.deployment.get("arm_mode", "single_right")
         self.grasp_assist = serving_config.deployment.get("grasp_assist", {})
-        self.placement_clearance = serving_config.deployment.get("placement_clearance", {})
         self.trajectory_smoothing = serving_config.deployment.get(
             "trajectory_smoothing", {}
         )
@@ -590,48 +371,20 @@ class HumanEgoPolicy(PreTrainedPolicy):
             poses, grasp, scene, alignment, grasp_assist_for_side(self.grasp_assist, side)
         )
         if assist is not None:
-            ramp_end = assist["effective_close_idx"]
-            if ramp_end is None:
-                ramp_end = len(poses) - 1
             logger.info(
-                "grasp_assist_applied %s side=%s target=%s close_step=%d dist_m=%.4f "
-                "correction_cam_m=%s effective_close_step=%s ramp=%d..%s "
-                "max_added_step_m=%.4f grasp_delayed=%s",
+                "grasp_assist_applied %s side=%s target=%s close_step=%d "
+                "approach_arc_length_m=%.4f dist_m=%.4f correction_cam_m=%s",
                 request_tag(),
                 side,
                 assist["target_object_key"],
                 assist["close_idx"],
+                assist["approach_arc_length_m"],
                 assist["dist_m"],
                 assist["correction_cam_m"],
-                assist["effective_close_idx"],
-                assist["ramp_start"],
-                ramp_end,
-                assist["max_added_step_m"],
-                assist["grasp_delayed"],
             )
             if trace:
                 trace.json(f"{output_dir}/grasp_assist.json", assist)
                 trace.array(f"{output_dir}/assisted_ee_actions.npy", _pack_actions(poses, grasp))
-        poses, clearance = _guard_placement_clearance(
-            poses, scene, alignment, placement_clearance_for_side(self.placement_clearance, side)
-        )
-        if clearance is not None:
-            logger.info(
-                "placement_clearance_applied %s side=%s target=%s h_top_m=%.4f "
-                "min_height_m=%.4f affected_steps=%d max_lift_m=%.4f",
-                request_tag(),
-                side,
-                clearance["target_object_key"],
-                clearance["h_top_m"],
-                clearance["min_surface_height_m"],
-                clearance["affected_steps"],
-                clearance["max_lift_m"],
-            )
-            if trace:
-                trace.json(f"{output_dir}/placement_clearance.json", clearance)
-                trace.array(
-                    f"{output_dir}/clearance_guarded_ee_actions.npy", _pack_actions(poses, grasp)
-                )
         if side == "left":
             poses = mirror_pose(poses)
         actions = _pack_actions(poses, grasp)

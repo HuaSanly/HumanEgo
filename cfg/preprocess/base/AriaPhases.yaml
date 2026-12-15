@@ -12,7 +12,7 @@ stop_min_on_frames: 75       # Final pass: minimum total length of a stop segmen
 
 # --- Orientation & Veto Logic ---
 # Prevents labeling active head scanning as a static stop.
-stop_yaw_veto_deg: 20.0      # If total Yaw change during a stop exceeds this (degrees), the stop is canceled.
+stop_yaw_veto_deg: 45.0      # If total Yaw change during a stop exceeds this (degrees), the stop is canceled.
                              # Increase if you have a lot of active head movement; decrease for stricter stability.
 
 # --- Temporal Offsets & Transitions ---

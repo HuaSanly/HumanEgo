@@ -37,6 +37,7 @@ import os
 import cv2
 import json
 import numpy as np
+from preprocess_stereo._common import write_image
 from typing import Optional, List, Tuple
 
 from utils.utils_io import load_cfg
@@ -75,6 +76,8 @@ class VisualKptsEngine:
         self.cfg = load_cfg(cfg_path) if cfg_path else None
         self.cotracker_data = None
         self.global_image_list = []
+        self.path_to_idx = {}
+        self.is_robot = False
         self.preloaded_hands =[]
         self.preloaded_cams =[]
         
@@ -85,8 +88,12 @@ class VisualKptsEngine:
         """Preloads camera intrinsics, extrinsics, and hand kinematics for the entire sequence."""
         self.cfg = load_cfg(cfg_path)
         self.global_image_list = all_image_paths
+        self.path_to_idx = {}
+        for idx, path in enumerate(all_image_paths):
+            self.path_to_idx.setdefault(path, idx)
 
         cotracker_json = os.path.join(mps_path, "preprocess", "cotracker_results.json")
+        self.cotracker_data = None
         if os.path.exists(cotracker_json):
             with open(cotracker_json, 'r') as f:
                 self.cotracker_data = json.load(f)
@@ -97,10 +104,10 @@ class VisualKptsEngine:
 
         # Detect source: Aria (aria_hands.json) vs Robot (robot_state.json)
         sample_dir = os.path.dirname(all_image_paths[0])
-        is_robot = os.path.exists(os.path.join(sample_dir, "robot_state.json")) and \
-                   not os.path.exists(os.path.join(sample_dir, "aria_hands.json"))
+        self.is_robot = os.path.exists(os.path.join(sample_dir, "robot_state.json")) and \
+                        not os.path.exists(os.path.join(sample_dir, "aria_hands.json"))
 
-        if is_robot:
+        if self.is_robot:
             # Robot mode: load session_meta once for static camera
             meta_path = os.path.join(mps_path, "preprocess", "session_meta.json")
             with open(meta_path, 'r') as f:
@@ -148,10 +155,12 @@ class VisualKptsEngine:
                 try:
                     with open(os.path.join(frame_dir, "aria_cam_rgb.json"), 'r') as f:
                         self.preloaded_cams.append(json.load(f))
+                except (OSError, ValueError):
+                    self.preloaded_cams.append(None)
+                try:
                     with open(os.path.join(frame_dir, "aria_hands.json"), 'r') as f:
                         self.preloaded_hands.append(json.load(f))
-                except:
-                    self.preloaded_cams.append(None)
+                except (OSError, ValueError):
                     self.preloaded_hands.append(None)
 
     def _get_segments_3d_oriented_binary(self, hand_json: dict) -> tuple[List[Tuple[np.ndarray, np.ndarray]], bool]:
@@ -254,7 +263,7 @@ class VisualKptsEngine:
                                      (int(uvz_n[p_i,0]), int(uvz_n[p_i,1])), draw_col, thickness, cv2.LINE_AA)
 
             # Draw Object Trails
-            if self.cotracker_data:
+            if self.cotracker_data and "tracks" in self.cotracker_data:
                 tracks = np.array(self.cotracker_data["tracks"])
                 vis = np.array(self.cotracker_data["visibility"])
                 if g_idx < len(tracks):
@@ -309,19 +318,20 @@ class VisualKptsEngine:
 
     def process(self, image_path: str, cfg_path: str, frame_idx: int, all_image_paths: List[str], mps_path: str, draw_axes: bool = False):
         """Main entry point for full-frame processing."""
-        if self.cfg is None or self.global_image_list != all_image_paths:
+        if self.global_image_list is not all_image_paths and self.global_image_list != all_image_paths:
             self._load_global_data(mps_path, cfg_path, all_image_paths)
+        return self.render_frame(image_path, draw_axes)
 
-        try: 
-            g_idx = self.global_image_list.index(image_path)
-        except ValueError: 
+    def render_frame(self, image_path, draw_axes=False):
+        g_idx = self.path_to_idx.get(image_path)
+        if g_idx is None:
             return cv2.imread(image_path)
 
         frame_dir = os.path.dirname(image_path)
 
-        # Only generate WArmObjKpts for rgb and rgb_WoArm bases.
-        # Skipped: rgb_WoArmObj base, all WArmKpts variants (hand-only, no objects).
-        for img_name in ['rgb', 'rgb_WoArm']:
+        # RobotPreprocess uses the raw overlay as a resume-stage marker.
+        render_raw = self.cfg.get("render_raw_rgb_kpts", self.is_robot)
+        for img_name in ("rgb", "rgb_WoArm") if render_raw else ("rgb_WoArm",):
             bg_path = os.path.join(frame_dir, f'{img_name}.png')
             canvas = cv2.imread(bg_path) if os.path.exists(bg_path) else cv2.imread(image_path)
             if canvas is None: return None
@@ -381,7 +391,7 @@ class VisualKptsEngine:
                                 self._draw_kpt_with_core(canvas, pt[0], pt[1], color, self.cfg.visualkpts_radius_current + 1)
                     c_idx += 1
             save_path = os.path.join(os.path.dirname(image_path), f"{img_name}_WArmObjKpts.png")
-            cv2.imwrite(save_path, canvas)
+            write_image(save_path, canvas)
 
         return canvas
 

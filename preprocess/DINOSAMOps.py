@@ -31,23 +31,28 @@ import time
 import atexit
 import tempfile
 import subprocess
+from contextlib import redirect_stdout
 import cv2
 import numpy as np
 
-from utils.utils_io import load_cfg
+from preprocess_stereo._common import (
+    AsyncImageWriter, close_frame_worker, load_frame_worker_config,
+    request_frame_worker, wait_for_frame_worker, write_image,
+)
 
 # =========================================================
 # Persistent DINOSAM Worker
 # =========================================================
 
 _WORKER = None
+_MODEL_KEYS = ("dino_model_id", "sam2_repo_id", "sam2_checkpoint_name", "sam2_config")
 
 class _DinoSamWorker:
     """
     Manages a long-running subprocess to perform GPU-intensive segmentation.
     """
-    def __init__(self, cfg_path: str, force_cpu: bool = False):
-        self.cfg_path = cfg_path
+    def __init__(self, cfg_path: str, force_cpu: bool = False, *, model_identity=None):
+        self.model_identity = model_identity
         env = os.environ.copy()
 
         # Cumulative statistics
@@ -73,116 +78,102 @@ class _DinoSamWorker:
             env=env,
         )
 
-        # Wait for READY or handle initialization errors
-        init_error = None
-        while True:
-            line = self.proc.stdout.readline()
-            if line == "":
-                break
-            
-            line = line.strip()
-            # Attempt to parse as JSON in case sub-process returns an error packet
-            if line.startswith("{"):
-                try:
-                    resp = json.loads(line)
-                    if not resp.get("ok", True):
-                        init_error = resp.get("error", "Unknown init error")
-                        break
-                except:
-                    pass
-            
-            if line == "READY":
-                print("║ [DINOSAM] Worker subprocess is READY.")
-                return 
-        
-        # Termination logic if initialization fails
-        self.proc.terminate()
-        error_msg = init_error if init_error else "Worker process exited unexpectedly during initialization."
-        raise RuntimeError(f"DINOSAM worker failed: {error_msg}")
+        wait_for_frame_worker(self.proc, "DINOSAM")
+        print("║ [DINOSAM] Worker subprocess is READY.")
 
-    def process(self, image_path, prompts_dict):
+    def process(self, image_path, prompts_dict, return_vis=True, *, box_threshold=None, defer_writes=False):
         """
         Sends a processing request to the persistent worker.
         """
         t_start = time.perf_counter()
 
         # Temporary path for visualization output
-        tmp_vis = os.path.join(tempfile.gettempdir(), f"dino_vis_{uuid.uuid4().hex}.png")
+        tmp_vis = os.path.join(tempfile.gettempdir(), f"dino_vis_{uuid.uuid4().hex}.png") if return_vis else None
 
         req = {
             "cmd": "process",
-            "image_path": image_path,
+            "image_path": os.fspath(image_path),
             "prompts_dict": prompts_dict,
+            "box_threshold": box_threshold,
             "vis_path": tmp_vis,
+            "defer_writes": defer_writes,
         }
 
         try:
-            self.proc.stdin.write(json.dumps(req) + "\n")
-            self.proc.stdin.flush()
-
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError("Worker process died during processing.")
-            
-            resp = json.loads(line)
-            if not resp.get("ok", False):
-                raise RuntimeError(resp.get("error", "DINOSAM worker error"))
-
-            # Read visualization result back
-            vis = cv2.imread(tmp_vis)
+            resp = request_frame_worker(self.proc, req, "DINOSAM")
+            vis = cv2.imread(tmp_vis) if tmp_vis is not None else None
 
             duration = time.perf_counter() - t_start
             self.total_time += duration
             self.total_frames += 1
             self.total_prompts += resp.get("num_prompts", 0)
 
-            if vis is None:
+            if return_vis and vis is None:
                 # Return a black placeholder if image reading fails
                 vis = np.zeros((640, 1280, 3), dtype=np.uint8)
             
             return vis
         
         finally:
-            if os.path.exists(tmp_vis):
-                try: os.remove(tmp_vis)
-                except: pass
+            if tmp_vis is not None and os.path.exists(tmp_vis):
+                os.remove(tmp_vis)
 
     def close(self):
         """
         Signals the worker to exit and cleans up resources.
         """
-        print("║ [DINOSAM] Closing worker subprocess...")
-        try:
-            self.proc.stdin.write(json.dumps({"cmd": "exit"}) + "\n")
-            self.proc.stdin.flush()
-            self.proc.wait(timeout=3)
-        except:
-            if hasattr(self, 'proc'):
-                self.proc.kill()
+        close_frame_worker(self.proc)
 
 
 # =========================================================
 # Public APIs
 # =========================================================
 
-def _get_worker(cfg_path: str):
+def _get_worker(cfg_path: str, cfg=None):
     """
     Singleton factory for the persistent worker.
     """
     global _WORKER
+    if cfg is None:
+        cfg = load_frame_worker_config(cfg_path)
+    identity = tuple(cfg[key] for key in _MODEL_KEYS)
+    if _WORKER is not None and (_WORKER.model_identity != identity or _WORKER.proc.poll() is not None):
+        release_dinosam_worker()
     if _WORKER is None:
-        _WORKER = _DinoSamWorker(cfg_path)
-        atexit.register(_WORKER.close)
+        _WORKER = _DinoSamWorker(os.fspath(cfg_path), model_identity=identity)
     return _WORKER
 
 
-def run_dinosam(*, cfg_path, image_path):
+def run_dinosam(*, cfg_path, image_path, prompts_dict=None, return_vis=True, defer_writes=False):
     """
     High-level API for processing multiple prompts on a single image.
     """
-    worker = _get_worker(cfg_path)
-    prompts_dict = load_cfg(cfg_path).dinosam_prompt
-    return worker.process(image_path, prompts_dict)
+    cfg = load_frame_worker_config(cfg_path)
+    worker = _get_worker(cfg_path, cfg)
+    if prompts_dict is None:
+        prompts_dict = cfg.dinosam_prompt
+    return worker.process(image_path, dict(prompts_dict), return_vis, box_threshold=cfg.box_threshold,
+                          defer_writes=defer_writes)
+
+
+def flush_dinosam_writes():
+    if _WORKER is not None:
+        request_frame_worker(_WORKER.proc, {"cmd": "flush"}, "DINOSAM")
+
+
+def reset_dinosam_stats():
+    if _WORKER is not None:
+        _WORKER.total_frames = _WORKER.total_prompts = _WORKER.total_time = 0
+
+
+def release_dinosam_worker():
+    global _WORKER
+    worker, _WORKER = _WORKER, None
+    if worker is not None:
+        worker.close()
+
+
+atexit.register(release_dinosam_worker)
 
 
 def print_dinosam_stats():
@@ -198,7 +189,7 @@ def print_dinosam_stats():
         # Calculate performance metrics
         avg_frame_fps = total_f / total_t
         avg_mask_fps = total_p / total_t 
-        ms_per_mask = (total_t / total_p) * 1000
+        ms_per_mask = (total_t / total_p) * 1000 if total_p else 0.0
         
         print(f"╔" + "═"*60)
         print(f"║ [DINOSAM Pipeline Summary]")
@@ -219,25 +210,15 @@ def _worker_loop(cfg_path: str):
     """
     Main loop for the worker subprocess.
     """
-    # Defer heavy imports until the subprocess starts
-    import torch
-    import sys
-    import json
-    
     def _send(obj):
         sys.stdout.write(json.dumps(obj) + "\n")
         sys.stdout.flush()
 
     try:
-        from preprocess.DINOSAM import DINOSAM
-        from utils.utils_io import load_cfg
-        
-        # Clean VRAM cache
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            
-        cfg = load_cfg(cfg_path)
-        dino = DINOSAM(cfg_path)
+        with redirect_stdout(sys.stderr):
+            from preprocess.DINOSAM import DINOSAM
+
+            dino = DINOSAM(cfg_path)
         
         # Signal the parent process that initialization is finished
         sys.stdout.write("READY\n")
@@ -248,31 +229,32 @@ def _worker_loop(cfg_path: str):
         _send({"ok": False, "error": f"Worker init failed: {str(e)}"})
         sys.exit(1)
 
-    # Listen for processing requests from parent via stdin
-    for line in sys.stdin:
-        line = line.strip()
-        if not line: continue
-        try:
-            req = json.loads(line)
-            if req.get("cmd") == "exit":
-                break
+    with AsyncImageWriter() as writer:
+        for line in sys.stdin:
+            try:
+                req = json.loads(line)
+                if req["cmd"] == "exit":
+                    break
+                if req["cmd"] == "flush":
+                    writer.flush()
+                    dino.engine.predictor.reset_predictor()
+                    _send({"ok": True})
+                    continue
 
-            vis, p_count = dino.process_and_save(
-                image_path=req["image_path"],
-                prompts_dict=req["prompts_dict"],
-            )
-
-            if vis is None:
-                # Fallback to empty image if rendering fails
-                vis = np.zeros((640, 1280, 3), dtype=np.uint8)
-
-            cv2.imwrite(req["vis_path"], vis)
-            _send({"ok": True, "num_prompts": p_count}) 
-
-        except Exception as e:
-            _send({"ok": False, "error": str(e)})
-
-    sys.exit(0)
+                with redirect_stdout(sys.stderr):
+                    vis, count = dino.process_and_save(
+                        req["image_path"], req["prompts_dict"], return_vis=req["vis_path"] is not None,
+                        box_threshold=req["box_threshold"], image_writer=writer,
+                    )
+                if not req["defer_writes"]:
+                    writer.flush()
+                if req["vis_path"] is not None:
+                    if vis is None:
+                        vis = np.zeros((640, 1280, 3), dtype=np.uint8)
+                    write_image(req["vis_path"], vis)
+                _send({"ok": True, "num_prompts": count})
+            except Exception as error:
+                _send({"ok": False, "error": str(error)})
 
 
 if __name__ == "__main__":

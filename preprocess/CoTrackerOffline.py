@@ -65,7 +65,8 @@ class CoTrackerOfflineEngine:
         ckpt = hf_hub_download(repo_id="facebook/cotracker3", filename="scaled_offline.pth")
         self.model = CoTrackerPredictor(checkpoint=ckpt).to(self.device)
 
-    def _get_device(self):
+    @staticmethod
+    def _get_device():
         """Determines the optimal hardware accelerator (CUDA/MPS/CPU)."""
         if torch.cuda.is_available(): return "cuda"
         if hasattr(torch.backends, "mps") and torch.backends.mps.is_available(): return "mps"
@@ -205,7 +206,6 @@ class CoTrackerOfflineEngine:
 
     def cleanup(self):
         """Release PyTorch model and VRAM."""
-        self.model.to("cpu")
         del self.model
         gc.collect()
         if "cuda" in self.device: torch.cuda.empty_cache()
@@ -270,11 +270,15 @@ class CoTrackerOfflineManager:
     inference upon the first call, and rendering visualizations sequentially thereafter.
     """
     def __init__(self):
-        self.tracks = None
-        self.vis = None
         self.engine = None
         self.visualizer = CoTrackerVisualizer()
+        self.reset()
 
+    def reset(self):
+        self.tracks = None
+        self.vis = None
+        self.cfg = None
+        self.obj_slices = {}
         self.inference_time = 0
         self.total_frames = 0
         self.num_points = 0
@@ -283,8 +287,7 @@ class CoTrackerOfflineManager:
         # 1. INIT Inference (Triggered only on the first frame)
         if self.tracks is None:
             cfg = load_cfg(cfg_path)
-            self.cfg = cfg 
-            self.engine = CoTrackerOfflineEngine(cfg)
+            self.cfg = cfg
             
             print(f"║ [CoTracker] Actual frames for tracking: {len(all_image_paths)}")
 
@@ -315,6 +318,15 @@ class CoTrackerOfflineManager:
                 print("║[Error] No keypoints or no image list.")
                 return cv2.imread(image_path)
 
+            if self.engine is not None and self.engine.device != CoTrackerOfflineEngine._get_device():
+                self.engine.cleanup()
+                self.engine = None
+            if self.engine is None:
+                self.engine = CoTrackerOfflineEngine(cfg)
+            else:
+                # The checkpoint is fixed. Resolution, chunk size and reference index are per video.
+                self.engine.cfg = cfg
+
             # Execute full-sequence inference (tracking all object points simultaneously)
             t_inf_start = time.perf_counter()
             self.tracks, self.vis = self.engine.run_inference(all_image_paths, init_kpts, cfg.ref_idx)
@@ -337,10 +349,6 @@ class CoTrackerOfflineManager:
                 json.dump(res, f, cls=NumpyEncoder, indent=4)
             print(f"║ [CoTracker] Multi-object results saved to {res_path}")
 
-            # Release model VRAM
-            self.engine.cleanup()
-            self.engine = None 
-
         # 2. Render Current Frame (Visualizer handles the full global track array)
         img = cv2.imread(image_path)
         if self.tracks is not None and frame_idx < len(self.tracks):
@@ -357,9 +365,18 @@ _COTRACKER_INSTANCE = CoTrackerOfflineManager()
 
 
 def reset_cotracker_offline():
-    """Reset the singleton so a new session gets a fresh inference run."""
-    global _COTRACKER_INSTANCE
-    _COTRACKER_INSTANCE = CoTrackerOfflineManager()
+    """Clear recording data while keeping CoTracker3 weights resident."""
+    _COTRACKER_INSTANCE.reset()
+    if _COTRACKER_INSTANCE.engine is not None:
+        _COTRACKER_INSTANCE.engine.cfg = None
+
+
+def release_cotracker_offline():
+    reset_cotracker_offline()
+    instance = _COTRACKER_INSTANCE
+    if instance.engine is not None:
+        engine, instance.engine = instance.engine, None
+        engine.cleanup()
 
 
 def run_cotracker_offline(image_path, cfg_path, frame_idx, all_image_paths=None, mps_path=None, save_path=None):
@@ -378,7 +395,7 @@ def run_cotracker_offline(image_path, cfg_path, frame_idx, all_image_paths=None,
 def print_cotracker_offline_stats():
     """Prints cumulative performance and throughput statistics."""
     instance = _COTRACKER_INSTANCE
-    if instance.total_frames > 0:
+    if instance.inference_time > 0:
         inf_time = instance.inference_time
         total_f = instance.total_frames
         total_p = instance.num_points

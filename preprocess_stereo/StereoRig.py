@@ -23,7 +23,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 from tqdm import tqdm
 
-from ._common import frame_dir, read_image, write_image, write_json
+from ._common import AsyncImageWriter, frame_dir, read_image, write_json
 
 
 HEAD_OFFSET = (-0.05057, -0.01874, 0.04309)
@@ -563,10 +563,10 @@ def extract_stereo_images_and_metadata(source, session, recording, trajectory, r
                 **{key: getattr(rig, key).tolist() for key in ("F_lr", "R1", "R2", "P1", "P2", "Q")}}
     command = ["ffmpeg", "-v", "error", "-nostdin", "-xerror",
                "-noautorotate", "-discard", "all", f"-discard:{recording.rgb_index}", "none",
-               "-i", str(source),
+               "-threads", "4", "-i", str(source),
                "-map", f"0:{recording.rgb_index}", "-an", "-sn", "-dn", "-vsync", "0",
                "-threads", "1", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
-    with tempfile.TemporaryFile() as errors:
+    with AsyncImageWriter() as images, tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors)
         try:
             for original in tqdm(range(len(recording.rgb_timestamps_ns)), desc="Stereo RGB"):
@@ -584,8 +584,8 @@ def extract_stereo_images_and_metadata(source, session, recording, trajectory, r
                 folder.mkdir(parents=True, exist_ok=True)
                 for name, eye, remap in zip(("rgb.png", "rgb_right.png"),
                                             (image[:, :width], image[:, width:]), maps):
-                    undist = cv2.remap(eye, *remap, cv2.INTER_LINEAR) if remap is not None else eye
-                    write_image(folder / name, undist)
+                    undist = cv2.remap(eye, *remap, cv2.INTER_LINEAR) if remap is not None else eye.copy()
+                    images.submit(folder / name, undist)
                 d2w = trajectory["d2w"][idx]
                 identity = {"idx": idx, "ts": int(trajectory["timestamps_ns"][idx])}
                 rel = f"preprocess/all_data/{idx:05d}"

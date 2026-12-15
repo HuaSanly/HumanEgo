@@ -49,6 +49,7 @@ from scipy.spatial.transform import Rotation as R
 
 from utils.utils_io import load_cfg
 from utils.utils_media import create_video_from_frames
+from preprocess_stereo._common import is_cuda_failure
 
 from preprocess.AriaCamTypes import AriaCam
 from preprocess.AriaHandsTypes import (
@@ -313,6 +314,8 @@ class HaMeRModel:
             self.model.eval()
             print(f"[HaMeR] Model loaded on {self.device}")
         except Exception as e:
+            if is_cuda_failure(e):
+                raise
             print(f"[HaMeR] WARNING: Failed to load HaMeR model: {e}")
             self.model = None
 
@@ -493,6 +496,8 @@ class HaMeRModel:
             }
 
         except Exception as e:
+            if is_cuda_failure(e):
+                raise
             import traceback
             traceback.print_exc()
             return None
@@ -682,6 +687,7 @@ class ViTPoseHandDetector:
             dataset="wholebody",
             device=device,
         )
+        self.model.save_state = False
         self._model_name = model_name
         print(f"[ViTPose] Loaded ViTPose-{model_name.upper()} wholebody + YOLOv8s (from HuggingFace Hub)")
         ViTPoseHandDetector.VITPOSE_AVAILABLE = True
@@ -799,6 +805,47 @@ class ViTPoseHandDetector:
         return detections
 
 
+_HAND_MODELS = {}
+
+
+def _create_hand_models(device):
+    try:
+        detector = ViTPoseHandDetector(device=device)
+        name = "ViTPose"
+    except Exception as error:
+        if is_cuda_failure(error):
+            raise
+        print(f"[HaMeR] ViTPose not available ({error}), falling back to MediaPipe detector")
+        detector = MediaPipeHandDetector()
+        name = "MediaPipe"
+    return detector, name, HaMeRModel(device=device)
+
+
+def get_cached_hand_models(device="cuda"):
+    device = torch.device(device if torch.cuda.is_available() else "cpu")
+    key = f"cuda:{torch.cuda.current_device()}" if device.type == "cuda" and device.index is None else str(device)
+    if key not in _HAND_MODELS:
+        models = _create_hand_models(key)
+        if models[2].is_available:
+            _HAND_MODELS[key] = models
+        return models
+    return _HAND_MODELS[key]
+
+
+def reset_cached_hand_detectors():
+    for detector, name, _ in _HAND_MODELS.values():
+        if name == "ViTPose":
+            detector.model.reset()
+
+
+def release_cached_hand_models():
+    models = tuple(_HAND_MODELS.values())
+    _HAND_MODELS.clear()
+    for detector, name, _ in models:
+        if name == "MediaPipe":
+            detector.landmarker.close()
+
+
 class HaMeRHandsGenerator:
     """
     Generates Aria-compatible hand tracking data using HaMeR (Hand Mesh Recovery).
@@ -810,7 +857,7 @@ class HaMeRHandsGenerator:
     Produces the same AriaHands data structure and JSON format for seamless integration.
     """
 
-    def __init__(self, mps_path: str, cfg_path: str, aria_cam: AriaCam):
+    def __init__(self, mps_path: str, cfg_path: str, aria_cam: AriaCam, *, keep_models_loaded=False):
         """
         Args:
             mps_path: Root data directory (e.g., data/mps_serve_bread_000_vrs).
@@ -821,17 +868,9 @@ class HaMeRHandsGenerator:
         self.cfg = load_cfg(cfg_path)
         self.aria_cam = aria_cam
 
-        # Stage 1: Hand detector (prefer ViTPose, fall back to MediaPipe)
-        try:
-            self.detector = ViTPoseHandDetector(device="cuda")
-            self._detector_name = "ViTPose"
-        except (ImportError, FileNotFoundError, Exception) as e:
-            print(f"[HaMeR] ViTPose not available ({e}), falling back to MediaPipe detector")
-            self.detector = MediaPipeHandDetector()
-            self._detector_name = "MediaPipe"
-
-        # Stage 2: HaMeR model
-        self.hamer_model = HaMeRModel()
+        load_models = get_cached_hand_models if keep_models_loaded else _create_hand_models
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.detector, self._detector_name, self.hamer_model = load_models(device)
 
         if not self.hamer_model.is_available:
             print(

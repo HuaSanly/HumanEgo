@@ -35,6 +35,7 @@ from tqdm import tqdm
 import json
 import re
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 import cv2
 
 from projectaria_tools.core import data_provider, mps
@@ -45,12 +46,12 @@ from preprocess.AriaCam import AriaCamGenerator
 from preprocess.AriaHands import AriaHandsGenerator
 from preprocess.AriaSlam import AriaSlamGenerator
 from preprocess.AriaPhases import AriaPhasesGenerator
-from preprocess.DINOSAMOps import run_dinosam, print_dinosam_stats
+from preprocess.DINOSAMOps import flush_dinosam_writes, print_dinosam_stats, reset_dinosam_stats, run_dinosam
 from preprocess.KptsSelector import run_kptsselector
 from preprocess.CoTrackerOffline import run_cotracker_offline, print_cotracker_offline_stats
 from preprocess.CamTriangulator import run_camtriagulator
-from preprocess.Lama import run_lama, print_lama_stats
-from preprocess.VisualKpts import run_visualkpts
+from preprocess.Lama import flush_lama_writes, print_lama_stats, reset_lama_stats, run_lama
+from preprocess.VisualKpts import VisualKptsEngine
 from preprocess.DatasetGen import run_datasetgen
 from preprocess.HandTrackingComparison import run_hand_tracking_comparison, HAND_ENTITY_KEYS
 
@@ -58,6 +59,10 @@ from preprocess.HandTrackingComparison import run_hand_tracking_comparison, HAND
 from utils.utils_media import create_video_from_frames
 from utils.utils_math import time_it
 from utils.utils_io import load_cfg_dynamic_task
+
+
+def _dedup_preserve_order(paths):
+    return list(dict.fromkeys(paths))
 
 # Hand detection method registry: method_name → (module_path, entry_function_name)
 HAND_METHOD_REGISTRY = {
@@ -109,13 +114,14 @@ class Preprocess:
     """
     The master orchestrator class executing the end-to-end preprocessing pipeline.
     """
-    def __init__(self, mps_path, cfg_path, task, export_video, export_gif):
+    def __init__(self, mps_path, cfg_path, task, export_video, export_gif, *, object_window_masks=False):
 
         self.mps_path = mps_path
         self.cfg_path = cfg_path
         self.task = task
         self.export_video = export_video
         self.export_gif = export_gif
+        self.object_window_masks = object_window_masks
         
         # Recursively loads the master config and automatically resolves all nested sub-configs
         self.cfg = load_cfg_dynamic_task(self.cfg_path, self.mps_path, self.task)
@@ -291,6 +297,11 @@ class Preprocess:
         print(f"║ [Info] Selecting reference frame: {self.object_ref_img_path}")
 
 
+    def _downstream_image_list(self):
+        images = _dedup_preserve_order(self.object_centric_image_list + self.raw_manip_image_list)
+        assert images[:len(self.object_centric_image_list)] == self.object_centric_image_list
+        return images
+
     @time_it
     def preprocess_dinosam(self) -> None:
         """
@@ -298,18 +309,34 @@ class Preprocess:
         """
         
         frames_all_dinosam = []
-        dinosam_image_list = self.object_centric_image_list + self.raw_manip_image_list
+        dinosam_image_list = self._downstream_image_list()
+        prompts = self.cfg.DINOSAM.dinosam_prompt
+        full_mask_frames = set(self.object_centric_image_list)
+        if self.object_window_masks and self.manip_image_list:
+            # real2sim_calibrate samples the first, middle and last training frames.
+            frames = self.manip_image_list
+            full_mask_frames.update((frames[0], frames[len(frames) // 2], frames[-1]))
+        arm_only = {"arm": prompts["arm"]} if "arm" in prompts else prompts
         print(f"║ [Info] DINOSAM/VisualGuide Processing {len(dinosam_image_list)} frames...")
-        for i, img_path in enumerate(tqdm(dinosam_image_list, desc="DINO+SAM2+Guide Pipeline")):
-            if not os.path.exists(img_path): continue
-            vis_dinosam = run_dinosam(
-                cfg_path=self.cfg.DINOSAM_path,
-                image_path=img_path,
-            )
-
-            if self.export_video:
-                frames_all_dinosam.append(vis_dinosam)
-
+        reset_dinosam_stats()
+        flushed = False
+        try:
+            for img_path in tqdm(dinosam_image_list, desc="DINO+SAM2+Guide Pipeline"):
+                if not os.path.exists(img_path):
+                    continue
+                selected = arm_only if self.object_window_masks and img_path not in full_mask_frames else prompts
+                vis = run_dinosam(cfg_path=self.cfg.DINOSAM_path, image_path=img_path,
+                                  prompts_dict=selected, return_vis=self.export_video, defer_writes=True)
+                if vis is not None:
+                    frames_all_dinosam.append(vis)
+            flush_dinosam_writes()
+            flushed = True
+        finally:
+            if not flushed:
+                try:
+                    flush_dinosam_writes()
+                except Exception:
+                    pass
         print_dinosam_stats()
 
         # if self.export_video:
@@ -370,7 +397,7 @@ class Preprocess:
         """
 
         frames_all_cotracker = []
-        cotracker_image_list = self.object_centric_image_list + self.raw_manip_image_list
+        cotracker_image_list = self._downstream_image_list()
         print(f"║ [Info] CoTracker Processing {len(cotracker_image_list)} frames...")
         for i, img_path in enumerate(tqdm(cotracker_image_list, desc="CoTracker Pipeline")):
             if not os.path.exists(img_path): continue
@@ -437,17 +464,26 @@ class Preprocess:
         """
         
         frames_all_lama = []
-        lama_image_list = self.object_centric_image_list + self.raw_manip_image_list
+        lama_image_list = self._downstream_image_list()
         print(f"║ [Info] Lama Processing {len(lama_image_list)} frames...")
-        for i, img_path in enumerate(tqdm(lama_image_list, desc="Lama Pipeline")):
-            if not os.path.exists(img_path): continue
-            vis_lama = run_lama(
-                image_path=img_path,
-                cfg_path=self.cfg.Lama_path
-            )
-
-            if self.export_video:
-                frames_all_lama.append(vis_lama)
+        reset_lama_stats()
+        flushed = False
+        try:
+            for i, img_path in enumerate(tqdm(lama_image_list, desc="Lama Pipeline")):
+                if not os.path.exists(img_path):
+                    continue
+                vis = run_lama(image_path=img_path, cfg_path=self.cfg.Lama_path, frame_idx=i,
+                               return_vis=self.export_video, defer_writes=True)
+                if vis is not None:
+                    frames_all_lama.append(vis)
+            flush_lama_writes()
+            flushed = True
+        finally:
+            if not flushed:
+                try:
+                    flush_lama_writes()
+                except Exception:
+                    pass
         
         print_lama_stats()
 
@@ -467,20 +503,24 @@ class Preprocess:
         """
         
         frames_all_visualkpts = []
-        visualkpts_image_list = self.object_centric_image_list + self.raw_manip_image_list
+        visualkpts_image_list = self._downstream_image_list()
         print(f"║ [Info] VisualKpts Processing {len(visualkpts_image_list)} frames...")
-        for i, img_path in enumerate(tqdm(visualkpts_image_list, desc="VisualKpts Pipeline")):
-            if not os.path.exists(img_path): continue
-            vis_visualkpts = run_visualkpts(
-                    image_path=img_path,
-                    cfg_path=self.cfg.VisualKpts_path,
-                    frame_idx=i,
-                    all_image_paths=visualkpts_image_list,
-                    mps_path=self.mps_path,
-                )
+        if not visualkpts_image_list:
+            return
+        engine = VisualKptsEngine()
+        engine._load_global_data(self.mps_path, self.cfg.VisualKpts_path, visualkpts_image_list)
 
-            if self.export_video:
-                frames_all_visualkpts.append(vis_visualkpts)
+        def render(image_path):
+            if os.path.exists(image_path):
+                frame = engine.render_frame(image_path)
+                if self.export_video:
+                    return frame
+
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+            results = pool.map(render, visualkpts_image_list)
+            for frame in tqdm(results, total=len(visualkpts_image_list), desc="VisualKpts Pipeline"):
+                if frame is not None:
+                    frames_all_visualkpts.append(frame)
 
         if self.export_video:
             create_video_from_frames(

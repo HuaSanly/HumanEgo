@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import gc
 import hashlib
 import json
 import multiprocessing
@@ -21,7 +22,8 @@ import numpy as np
 import yaml
 from tqdm import tqdm
 
-from ._common import atomic_write_text, frame_dir, read_image, read_json, write_json
+from ._common import (FrameWorkerDisconnectedError, atomic_write_text, frame_dir, is_cuda_failure,
+                      read_image, read_json, write_json)
 from .StereoRig import HEAD_OFFSET, HEAD_REFERENCE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -269,7 +271,7 @@ class SpatialStereoPreprocess:
 
         job = self.job
         self.shared = Preprocess(str(self.session), job["cfg_path"], job["task"],
-                                 job["export_video"], export_gif=False)
+                                 job["export_video"], export_gif=False, object_window_masks=True)
         self.cfg = self.shared.cfg
         _apply_depth_snapshot(self.cfg, self.settings)
 
@@ -302,10 +304,10 @@ class SpatialStereoPreprocess:
             ))
             write_json(self.prep / "stereo_rig_config.json", rig_info)
         depth_stats = StereoDepthGenerator(self.session, rig, self.cfg.StereoDepth,
-                                            self.job["export_video"]).run()
+                                            self.job["export_video"], keep_matcher_loaded=True).run()
         camera = build_stereo_camera(self.session, recording, trajectory)
         generator = StereoHaMeRHandsGenerator(self.session, self.cfg.AriaHands_path,
-                                              self.cfg.StereoHands, camera, rig)
+                                              self.cfg.StereoHands, camera, rig, keep_models_loaded=True)
         hands = generator.run()
         detector = generator.detector_name
         del generator
@@ -335,10 +337,10 @@ class SpatialStereoPreprocess:
             "frame_mapping": [{"idx": i, "source_frame_idx": int(original), "timestamp_ns": int(ts)}
                               for i, (original, ts) in enumerate(zip(trajectory["source_indices"], camera.tss))],
         }
-        write_json(self.session / SOURCE_FILE, record)
+        write_json(self.session / SOURCE_FILE, record, fsync=True)
         validate_prepared(self.session, self.settings, self.job["source_sha256"], require_complete=False)
         record["prepare_complete"] = True
-        write_json(self.session / SOURCE_FILE, record)
+        write_json(self.session / SOURCE_FILE, record, fsync=True)
         return record
 
     def _lift_objects(self):
@@ -413,7 +415,7 @@ class SpatialStereoPreprocess:
                 master["CoTracker"] = options
                 atomic_write_text(master_path, yaml.safe_dump(master, sort_keys=False))
         record.update(validate_training(self.session), downstream_complete=True)
-        write_json(source_record, record)
+        write_json(source_record, record, fsync=True)
 
 
 def _validate_component(task: str) -> None:
@@ -521,7 +523,7 @@ def _process_locked_batch(args, sources: list[Path], cfg_path: Path, settings: d
                      "prepare_complete": False, "downstream_complete": False, "error": None}
             index["recordings"].append(entry)
             by_hash[source_hash] = entry
-            write_json(index_path, index)
+            write_json(index_path, index, fsync=True)
         if entry["settings"] != settings:
             report_failure(source, f"settings conflict with {entry['session']}")
             continue
@@ -530,7 +532,7 @@ def _process_locked_batch(args, sources: list[Path], cfg_path: Path, settings: d
                 entry["status"] = "failed"
                 entry["error"] = "Previous worker was interrupted; manual review required"
                 _quarantine(entry, task_dir)
-                write_json(index_path, index)
+                write_json(index_path, index, fsync=True)
             report_failure(source, "earlier run requires manual review")
             continue
         pending.append((source, entry))
@@ -558,55 +560,56 @@ def _process_locked_batch(args, sources: list[Path], cfg_path: Path, settings: d
                 report_failure(source, str(error))
                 entry["status"], entry["error"] = "failed", str(error)
                 _quarantine(entry, task_dir)
-                write_json(index_path, index)
+                write_json(index_path, index, fsync=True)
             continue
         if args.stage == "downstream" and not entry["prepare_complete"]:
             report_failure(source, "prepare is incomplete")
             continue
         jobs.append((source, entry))
-    if jobs:
-        result = _run_worker({"preflight": True, "depth_cfg": depth_cfg,
-                              "needs_prepare": any(not e["prepare_complete"] for _, e in jobs)})
-        if not result["ok"]:
-            index["last_batch"] = {"input_dir": str(sources[0].parent), "stage": args.stage,
-                                   **counts, "preflight_error": result["error"]}
-            write_json(index_path, index)
-            raise RuntimeError(f"Global pipeline preflight failed:\n{result['error']}")
-    for position, (source, entry) in enumerate(jobs, 1):
-        print(f"║ [SpatialStereo {position}/{len(jobs)}] {source.name} -> {Path(entry['session']).name}", flush=True)
-        session = Path(entry["session"])
-        if not entry["prepare_complete"] and session.exists():
-            entry["status"] = "failed"
-            entry["error"] = f"Refusing to overwrite incomplete/unregistered outputs: {session}"
-            report_failure(source, entry["error"])
-            write_json(index_path, index)
-            continue
-        entry["status"], entry["error"] = "running", None
-        write_json(index_path, index)
-        job = {"source": str(source), "source_sha256": entry["source_sha256"], "session": str(session),
-               "settings": settings, "task": args.task, "cfg_path": str(cfg_path),
-               "backend_override": args.stereo_backend,
-               "stage": args.stage, "export_video": args.export_video}
-        try:
-            result = _run_worker(job)
-        except KeyboardInterrupt:
-            entry["status"], entry["error"] = "failed", "Interrupted by user"
-            _quarantine(entry, task_dir)
-            write_json(index_path, index)
-            raise
-        if result["ok"]:
-            record = read_json(session / SOURCE_FILE)
-            entry.update(status="complete" if record["downstream_complete"] else "prepared",
-                         prepare_complete=record["prepare_complete"], downstream_complete=record["downstream_complete"])
-            counts["success"] += 1
-        else:
-            entry["status"], entry["error"] = "failed", result["error"]
-            _quarantine(entry, task_dir)
-            report_failure(source, result["error"])
-        write_json(index_path, index)
+    with _PersistentBatchWorker() as worker:
+        if jobs:
+            result = worker.run({"preflight": True, "depth_cfg": depth_cfg,
+                                 "needs_prepare": any(not e["prepare_complete"] for _, e in jobs)})
+            if not result["ok"]:
+                index["last_batch"] = {"input_dir": str(sources[0].parent), "stage": args.stage,
+                                       **counts, "preflight_error": result["error"]}
+                write_json(index_path, index, fsync=True)
+                raise RuntimeError(f"Global pipeline preflight failed:\n{result['error']}")
+        for position, (source, entry) in enumerate(jobs, 1):
+            print(f"║ [SpatialStereo {position}/{len(jobs)}] {source.name} -> {Path(entry['session']).name}", flush=True)
+            session = Path(entry["session"])
+            if not entry["prepare_complete"] and session.exists():
+                entry["status"] = "failed"
+                entry["error"] = f"Refusing to overwrite incomplete/unregistered outputs: {session}"
+                report_failure(source, entry["error"])
+                write_json(index_path, index, fsync=True)
+                continue
+            entry["status"], entry["error"] = "running", None
+            write_json(index_path, index, fsync=True)
+            job = {"source": str(source), "source_sha256": entry["source_sha256"], "session": str(session),
+                   "settings": settings, "task": args.task, "cfg_path": str(cfg_path),
+                   "backend_override": args.stereo_backend,
+                   "stage": args.stage, "export_video": args.export_video}
+            try:
+                result = worker.run(job)
+            except KeyboardInterrupt:
+                entry["status"], entry["error"] = "failed", "Interrupted by user"
+                _quarantine(entry, task_dir)
+                write_json(index_path, index, fsync=True)
+                raise
+            if result["ok"]:
+                record = read_json(session / SOURCE_FILE)
+                entry.update(status="complete" if record["downstream_complete"] else "prepared",
+                             prepare_complete=record["prepare_complete"], downstream_complete=record["downstream_complete"])
+                counts["success"] += 1
+            else:
+                entry["status"], entry["error"] = "failed", result["error"]
+                _quarantine(entry, task_dir)
+                report_failure(source, result["error"])
+            write_json(index_path, index, fsync=True)
     index["last_batch"] = {"input_dir": str(sources[0].parent), "stage": args.stage, **counts,
                            "errors": failures}
-    write_json(index_path, index)
+    write_json(index_path, index, fsync=True)
     print(f"║ [SpatialStereo batch] success={counts['success']} skipped={counts['skipped']} failed={counts['failed']}", flush=True)
     return 1 if counts["failed"] else 0
 
@@ -635,60 +638,110 @@ def _preflight(job):
 
     if not job["needs_prepare"]:
         return
-    import gc
-    from preprocess.HaMeRHands import HaMeRModel, MediaPipeHandDetector, ViTPoseHandDetector
-    from .StereoDepth import create_stereo_matcher
+    from preprocess.HaMeRHands import get_cached_hand_models
+    from .StereoDepth import get_or_create_stereo_matcher
 
-    model = HaMeRModel()
+    _, _, model = get_cached_hand_models()
     if not model.is_available:
         raise RuntimeError("HaMeR unavailable; activate humanego and verify its model dependencies and weights")
+    get_or_create_stereo_matcher(job["depth_cfg"])
+
+
+def _reset_session_state():
+    for name, attr in (
+        ("preprocess.CoTrackerOffline", "reset_cotracker_offline"),
+        ("preprocess.DINOSAMOps", "reset_dinosam_stats"),
+        ("preprocess.Lama", "reset_lama_stats"),
+        ("preprocess.VisualKpts", "reset_visualkpts"),
+        (f"{__package__}.StereoObjectLifter", "reset_stereo_object_lifter"),
+        ("preprocess.HaMeRHands", "reset_cached_hand_detectors"),
+    ):
+        module = sys.modules.get(name)
+        if module is not None:
+            getattr(module, attr)()
+
+
+def _release_worker_models():
+    for name, attr in (
+        ("preprocess.DINOSAMOps", "release_dinosam_worker"),
+        ("preprocess.Lama", "release_lama_worker"),
+        ("preprocess.CoTrackerOffline", "release_cotracker_offline"),
+        ("preprocess.HaMeRHands", "release_cached_hand_models"),
+        (f"{__package__}.StereoDepth", "release_cached_stereo_matcher"),
+    ):
+        release = getattr(sys.modules.get(name), attr, None)
+        if release is not None:
+            try:
+                release()
+            except Exception as error:
+                print(f"║ [SpatialStereo] WARNING: worker cleanup failed: {error}", file=sys.stderr)
+
+
+def _execute_worker_job(job):
+    if job.get("preflight"):
+        _preflight(job)
+        return
+    settings, _ = _load_settings(
+        Path(job["cfg_path"]), job["task"], job["settings"]["head_model_offset_m"],
+        job["export_video"], job["backend_override"],
+    )
+    if settings != job["settings"] or _sha256(job["source"]) != job["source_sha256"]:
+        raise ValueError("Source MP4 or configuration changed after batch registration")
+    SpatialStereoPreprocess(job).run()
+    after, _ = _load_settings(
+        Path(job["cfg_path"]), job["task"], job["settings"]["head_model_offset_m"],
+        job["export_video"], job["backend_override"],
+    )
+    if after != settings or _sha256(job["source"]) != job["source_sha256"]:
+        raise ValueError("Source MP4 or configuration changed while processing")
+
+
+def _worker_result(job):
+    restart = False
     try:
-        detector = ViTPoseHandDetector(device="cuda")
-    except Exception as error:
-        print(f"║ [SpatialStereo] ViTPose unavailable ({error}); checking MediaPipe", flush=True)
-        detector = MediaPipeHandDetector()
-    del model, detector
-    gc.collect()
-    matcher = create_stereo_matcher(job["depth_cfg"])
-    matcher.release()
+        try:
+            _execute_worker_job(job)
+        finally:
+            if not job.get("preflight"):
+                try:
+                    _reset_session_state()
+                except Exception:
+                    restart = True
+                    raise
+    except Exception as exc:
+        error = traceback.format_exc()
+        print(error, file=sys.stderr, flush=True)
+        return {"ok": False, "error": error,
+                "restart": restart or isinstance(exc, FrameWorkerDisconnectedError) or is_cuda_failure(error)}
+    return {"ok": True}
 
 
 def _worker(job, connection):
-    result = {"ok": True}
     try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         if os.name != "nt":
             os.setsid()
         os.chdir(ROOT)
-        if job.get("preflight"):
-            _preflight(job)
-        else:
-            settings, _ = _load_settings(
-                Path(job["cfg_path"]), job["task"], job["settings"]["head_model_offset_m"],
-                job["export_video"], job["backend_override"],
-            )
-            if settings != job["settings"] or _sha256(job["source"]) != job["source_sha256"]:
-                raise ValueError("Source MP4 or configuration changed after batch registration")
-            SpatialStereoPreprocess(job).run()
-            after, _ = _load_settings(
-                Path(job["cfg_path"]), job["task"], job["settings"]["head_model_offset_m"],
-                job["export_video"], job["backend_override"],
-            )
-            if after != settings or _sha256(job["source"]) != job["source_sha256"]:
-                raise ValueError("Source MP4 or configuration changed while processing")
-    except BaseException:
-        error = traceback.format_exc()
-        print(error, file=sys.stderr, flush=True)
-        result = {"ok": False, "error": error}
-    finally:
-        for name, attr in (("preprocess.DINOSAMOps", "_WORKER"), ("preprocess.Lama", "_LAMA_WORKER")):
-            helper = getattr(sys.modules.get(name), attr, None)
-            if helper is not None:
-                try:
-                    helper.close()
-                except Exception as error:
-                    print(f"║ [SpatialStereo] WARNING: worker cleanup failed: {error}", file=sys.stderr)
-        try:
+        if job is not None:
+            result = _worker_result(job)
+            result.pop("restart", None)
             connection.send(result)
+            return
+        while True:
+            try:
+                request = connection.recv()
+            except EOFError:
+                break
+            if request["cmd"] == "shutdown":
+                break
+            result = _worker_result(request["job"])
+            gc.collect()
+            connection.send(result)
+            if result.get("restart"):
+                break
+    finally:
+        try:
+            _release_worker_models()
         finally:
             connection.close()
 
@@ -709,32 +762,89 @@ def _stop_worker(process):
         except ProcessLookupError:
             if process.is_alive():
                 process.terminate()
+        process.join(timeout=3)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            if process.is_alive():
+                process.kill()
+
+
+class _PersistentBatchWorker:
+    def __init__(self):
+        self.process = None
+        self.connection = None
+
+    def _start(self):
+        context = multiprocessing.get_context("spawn")
+        self.connection, child = context.Pipe()
+        try:
+            self.process = context.Process(target=_worker, args=(None, child))
+            self.process.start()
+        finally:
+            child.close()
+
+    def run(self, job):
+        try:
+            if self.process is not None and not self.process.is_alive():
+                self.close(force=True)
+            if self.process is None:
+                self._start()
+            self.connection.send({"cmd": "run", "job": job})
+            result = self.connection.recv()
+            if result.pop("restart", False):
+                self.close()
+            elif result["ok"] and self.process.exitcode not in (None, 0):
+                exitcode = self.close(force=True)
+                return {"ok": False, "error": f"Worker exit code {exitcode}"}
+        except KeyboardInterrupt:
+            self.close(force=True)
+            raise
+        except (EOFError, OSError) as error:
+            exitcode = self.close(force=True)
+            return {"ok": False, "error": f"Worker exited without a completion result (exit code {exitcode}): {error}"}
+        return result
+
+    def close(self, *, force=False):
+        process, connection = self.process, self.connection
+        self.process = self.connection = None
+        exitcode = None
+        try:
+            if process is not None and process.pid is not None:
+                try:
+                    if not force and process.is_alive():
+                        try:
+                            connection.send({"cmd": "shutdown"})
+                        except (EOFError, OSError):
+                            pass
+                        process.join(timeout=15)
+                finally:
+                    if force or process.exitcode != 0:
+                        _stop_worker(process)
+                    process.join()
+                    exitcode = process.exitcode
+        finally:
+            if connection is not None:
+                connection.close()
+            if process is not None:
+                process.close()
+        return exitcode
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close(force=exc_type is KeyboardInterrupt)
 
 
 def _run_worker(job):
-    context = multiprocessing.get_context("spawn")
-    receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(target=_worker, args=(job, sender))
-    try:
-        process.start()
-        sender.close()
-        try:
-            result = receiver.recv()
-        except EOFError:
-            result = {"ok": False, "error": "Worker exited without a completion result"}
-        process.join()
-        if process.exitcode:
-            return {"ok": False, "error": f"Worker exit code {process.exitcode}: {result.get('error', '')}"}
-        return result
-    finally:
-        if process.pid is not None:
-            # On POSIX the process group also covers DINO/LaMa children after a worker crash.
-            if os.name != "nt" or process.is_alive():
-                _stop_worker(process)
-            process.join()
-            process.close()
-        receiver.close()
-        sender.close()
+    """Run one job with the same isolation as a batch."""
+    with _PersistentBatchWorker() as worker:
+        result = worker.run(job)
+        exitcode = worker.close()
+    if result["ok"] and exitcode:
+        return {"ok": False, "error": f"Worker exit code {exitcode}"}
+    return result
 
 
 def main():

@@ -42,11 +42,16 @@ import uuid
 import atexit
 import tempfile
 import subprocess
+from contextlib import redirect_stdout
 import cv2
 import numpy as np
 import onnxruntime as ort
 from huggingface_hub import hf_hub_download
 
+from preprocess_stereo._common import (
+    AsyncImageWriter, close_frame_worker, load_frame_worker_config,
+    request_frame_worker, wait_for_frame_worker, write_image,
+)
 from utils.utils_vis import draw_glass_rect, draw_status_bar
 from utils.utils_vis import C_CYAN, C_GREEN, C_RED, C_GOLD, C_WHITE, C_GRAY
 from utils.utils_io import load_cfg
@@ -107,7 +112,7 @@ class LamaEngine:
         if 'CUDAExecutionProvider' not in self.session.get_providers():
             print("║ [Warning] CUDA not available for LaMa, falling back to CPU!")
 
-    def inpaint(self, image: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    def inpaint(self, image: np.ndarray, mask: np.ndarray, *, input_size=None, mask_dilation=None) -> np.ndarray:
         """
         Executes the inpainting process on a single image-mask pair.
         
@@ -119,11 +124,11 @@ class LamaEngine:
             np.ndarray: The inpainted BGR image.
         """
         h, w = image.shape[:2]
-        sz = self.cfg.lama_input_size
+        sz = self.cfg.lama_input_size if input_size is None else input_size
 
         # 1. Mask Dilation
         # Expand the mask slightly to ensure object boundaries and shadows are fully covered
-        k = self.cfg.lama_mask_dilation
+        k = self.cfg.lama_mask_dilation if mask_dilation is None else mask_dilation
         kernel = np.ones((k, k), np.uint8)
         mask = cv2.dilate(mask, kernel, iterations=2)
 
@@ -192,7 +197,8 @@ class Lama:
         
         return cv2.hconcat([left_vis, right_vis])
 
-    def process_and_save(self, image_path: str, frame_idx: int = 0) -> np.ndarray:
+    def process_and_save(self, image_path: str, frame_idx: int = 0, return_vis: bool = True, *,
+                         input_size=None, mask_dilation=None, image_writer=None) -> np.ndarray | None:
         """
         Loads the image and systematically applies inpainting for standard masks 
         (e.g., removing arm, removing arm+object).
@@ -200,6 +206,8 @@ class Lama:
         if not os.path.exists(image_path): 
             return None
         img = cv2.imread(image_path)
+        if img is None:
+            raise OSError(f"Could not read image: {image_path}")
 
         # Only generate rgb_WoArm.png (arm-removed background).
         # rgb_WoArmObj.png is no longer needed — saves ~50% Lama runtime.
@@ -207,19 +215,18 @@ class Lama:
         mask_path = os.path.join(os.path.dirname(image_path), f"{mask_name}.png")
 
         if not os.path.exists(mask_path):
-            return cv2.hconcat([img, img])
+            return cv2.hconcat([img, img]) if return_vis else None
 
         mask = cv2.imread(mask_path, 0)
 
         t_start = time.perf_counter()
-        res = self.engine.inpaint(img, mask)
+        res = self.engine.inpaint(img, mask, input_size=input_size, mask_dilation=mask_dilation)
         latency = time.perf_counter() - t_start
 
         save_path = os.path.join(os.path.dirname(image_path), "rgb_WoArm.png")
-        cv2.imwrite(save_path, res)
-
-        vis_img = self._render_vis(img, res, mask, latency, frame_idx)
-        return vis_img
+        save = write_image if image_writer is None else image_writer.submit
+        save(save_path, res)
+        return self._render_vis(img, res, mask, latency, frame_idx) if return_vis else None
 
 
 # ==============================================================================
@@ -229,8 +236,8 @@ _LAMA_WORKER = None
 
 class _LamaWorker:
     """Manages the persistent LaMa background process to ensure rapid multi-frame inference."""
-    def __init__(self, cfg_path: str):
-        self.cfg_path = cfg_path
+    def __init__(self, cfg_path: str, *, model_identity):
+        self.model_identity = model_identity
         self.total_frames = 0
         self.total_time = 0
         
@@ -243,58 +250,71 @@ class _LamaWorker:
             text=True, bufsize=1, env=env
         )
 
-        # Await initialization readiness from subprocess
-        while True:
-            line = self.proc.stdout.readline().strip()
-            if line == "READY": break
-            if line.startswith("{") and not json.loads(line).get("ok", True):
-                raise RuntimeError(f"Lama worker failed: {line}")
+        wait_for_frame_worker(self.proc, "LaMa")
 
-    def process(self, image_path: str, frame_idx: int) -> np.ndarray:
+    def process(self, image_path: str, frame_idx: int, return_vis: bool, *,
+                input_size, mask_dilation, defer_writes) -> np.ndarray | None:
         """Sends a JSON request to the worker and reads back the rendered visualization."""
         t_start = time.perf_counter()
 
-        tmp_vis = os.path.join(tempfile.gettempdir(), f"lama_vis_{uuid.uuid4().hex}.png")
-        req = {"cmd": "process", "image_path": image_path, "frame_idx": frame_idx, "vis_path": tmp_vis}
-        
-        self.proc.stdin.write(json.dumps(req) + "\n")
-        self.proc.stdin.flush()
-        
-        line = self.proc.stdout.readline()
-        if not line: raise RuntimeError("Lama worker died.")
-        
-        resp = json.loads(line)
-        if not resp.get("ok", False): raise RuntimeError(resp.get("error"))
-        
-        vis = cv2.imread(tmp_vis)
-        if os.path.exists(tmp_vis): os.remove(tmp_vis)
-
-        duration = time.perf_counter() - t_start
-        self.total_time += duration
-        self.total_frames += 1
-
-        return vis if vis is not None else np.zeros((640, 1280, 3), dtype=np.uint8)
+        tmp_vis = os.path.join(tempfile.gettempdir(), f"lama_vis_{uuid.uuid4().hex}.png") if return_vis else None
+        req = {"cmd": "process", "image_path": os.fspath(image_path), "frame_idx": frame_idx,
+               "vis_path": tmp_vis, "input_size": input_size, "mask_dilation": mask_dilation,
+               "defer_writes": defer_writes}
+        try:
+            request_frame_worker(self.proc, req, "LaMa")
+            vis = cv2.imread(tmp_vis) if tmp_vis is not None else None
+            self.total_time += time.perf_counter() - t_start
+            self.total_frames += 1
+            if return_vis and vis is None:
+                vis = np.zeros((640, 1280, 3), dtype=np.uint8)
+            return vis
+        finally:
+            if tmp_vis is not None and os.path.exists(tmp_vis):
+                os.remove(tmp_vis)
 
     def close(self):
         """Safely terminates the persistent subprocess."""
-        try:
-            self.proc.stdin.write(json.dumps({"cmd": "exit"}) + "\n")
-            self.proc.stdin.flush()
-            self.proc.wait(timeout=2)
-        except: self.proc.kill()
+        close_frame_worker(self.proc)
 
 
 # ==============================================================================
 # [Public Interface] API for Pipeline Integration
 # ==============================================================================
-def run_lama(image_path: str, cfg_path: str, frame_idx: int = 0) -> np.ndarray:
+def run_lama(image_path: str, cfg_path: str, frame_idx: int = 0, return_vis: bool = True, *,
+             defer_writes=False) -> np.ndarray | None:
     """Singleton entry point for triggering the LaMa worker from the main pipeline."""
     global _LAMA_WORKER
+    cfg = load_frame_worker_config(cfg_path)
+    identity = (cfg.lama_repo_id, cfg.lama_filename)
+    if _LAMA_WORKER is not None and (_LAMA_WORKER.model_identity != identity or _LAMA_WORKER.proc.poll() is not None):
+        release_lama_worker()
     if _LAMA_WORKER is None:
-        _LAMA_WORKER = _LamaWorker(cfg_path)
-        atexit.register(_LAMA_WORKER.close)
+        _LAMA_WORKER = _LamaWorker(os.fspath(cfg_path), model_identity=identity)
 
-    return _LAMA_WORKER.process(image_path, frame_idx)
+    return _LAMA_WORKER.process(image_path, frame_idx, return_vis, input_size=cfg.lama_input_size,
+                                mask_dilation=cfg.lama_mask_dilation, defer_writes=defer_writes)
+
+
+def flush_lama_writes():
+    if _LAMA_WORKER is not None:
+        request_frame_worker(_LAMA_WORKER.proc, {"cmd": "flush"}, "LaMa")
+
+
+def reset_lama_stats():
+    if _LAMA_WORKER is not None:
+        _LAMA_WORKER.total_frames = _LAMA_WORKER.total_time = 0
+
+
+def release_lama_worker():
+    global _LAMA_WORKER
+    worker, _LAMA_WORKER = _LAMA_WORKER, None
+    if worker is not None:
+        worker.close()
+
+
+atexit.register(release_lama_worker)
+
 
 def print_lama_stats():
     """Prints cumulative performance and throughput statistics upon pipeline completion."""
@@ -326,28 +346,39 @@ def _worker_loop(cfg_path: str):
         sys.stdout.flush()
 
     try:
-        lama_model = Lama(cfg_path)
+        with redirect_stdout(sys.stderr):
+            lama_model = Lama(cfg_path)
         sys.stdout.write("READY\n")
         sys.stdout.flush()
     except Exception as e:
         _send({"ok": False, "error": str(e)})
         sys.exit(1)
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line: continue
-        try:
-            req = json.loads(line)
-            if req.get("cmd") == "exit": break
-            
-            vis = lama_model.process_and_save(req["image_path"], req["frame_idx"])
-            cv2.imwrite(req["vis_path"], vis)
-            
-            _send({"ok": True})
-        except Exception as e:
-            _send({"ok": False, "error": str(e)})
-    
-    sys.exit(0)
+    with AsyncImageWriter() as writer:
+        for line in sys.stdin:
+            try:
+                req = json.loads(line)
+                if req["cmd"] == "exit":
+                    break
+                if req["cmd"] == "flush":
+                    writer.flush()
+                    _send({"ok": True})
+                    continue
+
+                with redirect_stdout(sys.stderr):
+                    vis = lama_model.process_and_save(
+                        req["image_path"], req["frame_idx"], return_vis=req["vis_path"] is not None,
+                        input_size=req["input_size"], mask_dilation=req["mask_dilation"], image_writer=writer,
+                    )
+                if not req["defer_writes"]:
+                    writer.flush()
+                if req["vis_path"] is not None:
+                    if vis is None:
+                        vis = np.zeros((640, 1280, 3), dtype=np.uint8)
+                    write_image(req["vis_path"], vis)
+                _send({"ok": True})
+            except Exception as error:
+                _send({"ok": False, "error": str(error)})
 
 
 if __name__ == "__main__":

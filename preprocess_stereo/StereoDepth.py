@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from importlib import import_module
+import json
 import os
 from pathlib import Path
 import sys
@@ -13,7 +14,7 @@ from tqdm import tqdm
 
 from utils.utils_math import time_it
 
-from ._common import frame_dir, read_image, read_json, write_image, write_json
+from ._common import AsyncImageWriter, frame_dir, read_image, read_json, write_json
 
 
 @dataclass(frozen=True)
@@ -252,12 +253,32 @@ def create_stereo_matcher(cfg):
     return SGBMStereoMatcher(cfg.get("sgbm", {}))
 
 
+_MATCHER_CACHE = None
+
+
+def get_or_create_stereo_matcher(cfg):
+    global _MATCHER_CACHE
+    key = json.dumps(cfg, sort_keys=True)
+    if _MATCHER_CACHE is None or _MATCHER_CACHE[0] != key:
+        release_cached_stereo_matcher()
+        _MATCHER_CACHE = (key, create_stereo_matcher(cfg))
+    return _MATCHER_CACHE[1]
+
+
+def release_cached_stereo_matcher():
+    global _MATCHER_CACHE
+    cached, _MATCHER_CACHE = _MATCHER_CACHE, None
+    if cached is not None:
+        cached[1].release()
+
+
 class StereoDepthGenerator:
-    def __init__(self, session, rig, cfg, export_video=False):
+    def __init__(self, session, rig, cfg, export_video=False, *, keep_matcher_loaded=False):
         self.session = Path(session)
         self.rig = rig
         self.cfg = cfg
         self.export_video = export_video
+        self.keep_matcher_loaded = keep_matcher_loaded
 
     @time_it
     def run(self):
@@ -270,7 +291,8 @@ class StereoDepthGenerator:
         prep = self.session / "preprocess"
         summary = read_json(prep / "aria_cam_rgb_config.json")
         width, height = self.rig.resolution
-        matcher = create_stereo_matcher(cfg)
+        load_matcher = get_or_create_stereo_matcher if self.keep_matcher_loaded else create_stereo_matcher
+        matcher = load_matcher(cfg)
         writer = None
         histogram = np.zeros(65536, dtype=np.int64)
         frames = []
@@ -283,31 +305,33 @@ class StereoDepthGenerator:
                                          summary["fps"], (width * 2, height))
                 if not writer.isOpened():
                     raise OSError(f"Could not open stereo depth video: {path}")
-            for idx in tqdm(range(summary["total_frames"]), desc="Stereo depth"):
-                folder = frame_dir(self.session, idx)
-                left = read_image(folder / "rgb.png")
-                right = read_image(folder / "rgb_right.png")
-                rectified = self.rig.rectify_pair(left, right)
-                disparity, valid_disp = matcher.predict_disparity(
-                    *(cv2.cvtColor(image, cv2.COLOR_BGR2RGB) for image in rectified)
-                )
-                depth = self.rig.disparity_to_left_depth(disparity, valid_disp, min_d, max_d)
-                result = StereoDepthResult(disparity, depth, depth > 0)
-                encoded = encode_depth_mm(result.depth_m, result.valid_mask)
-                write_image(folder / "depth_stereo.png", encoded)
-                valid = encoded != 0
-                histogram += np.bincount(encoded.ravel(), minlength=65536)
-                frames.append({"idx": idx, "valid_ratio": float(valid.mean()),
-                               "median_depth_m": float(np.median(encoded[valid]) / 1000) if valid.any() else None})
-                if writer is not None:
-                    fraction = np.clip((depth - min_d) / (max_d - min_d), 0, 1)
-                    colors = cv2.applyColorMap(np.uint8(255 * (1 - fraction)), cv2.COLORMAP_TURBO)
-                    colors[~valid] = 0
-                    writer.write(np.hstack((left, colors)))
+            with AsyncImageWriter() as images:
+                for idx in tqdm(range(summary["total_frames"]), desc="Stereo depth"):
+                    folder = frame_dir(self.session, idx)
+                    left = read_image(folder / "rgb.png")
+                    right = read_image(folder / "rgb_right.png")
+                    rectified = self.rig.rectify_pair(left, right)
+                    disparity, valid_disp = matcher.predict_disparity(
+                        *(cv2.cvtColor(image, cv2.COLOR_BGR2RGB) for image in rectified)
+                    )
+                    depth = self.rig.disparity_to_left_depth(disparity, valid_disp, min_d, max_d)
+                    result = StereoDepthResult(disparity, depth, depth > 0)
+                    encoded = encode_depth_mm(result.depth_m, result.valid_mask)
+                    images.submit(folder / "depth_stereo.png", encoded)
+                    valid = encoded != 0
+                    histogram += np.bincount(encoded.ravel(), minlength=65536)
+                    frames.append({"idx": idx, "valid_ratio": float(valid.mean()),
+                                   "median_depth_m": float(np.median(encoded[valid]) / 1000) if valid.any() else None})
+                    if writer is not None:
+                        fraction = np.clip((depth - min_d) / (max_d - min_d), 0, 1)
+                        colors = cv2.applyColorMap(np.uint8(255 * (1 - fraction)), cv2.COLORMAP_TURBO)
+                        colors[~valid] = 0
+                        writer.write(np.hstack((left, colors)))
         finally:
             if writer is not None:
                 writer.release()
-            matcher.release()
+            if not self.keep_matcher_loaded:
+                matcher.release()
 
         count = int(histogram[1:].sum())
         cumulative = np.cumsum(histogram[1:])

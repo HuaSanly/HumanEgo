@@ -20,6 +20,7 @@ Technical Specifics:
 import os
 import sys
 import subprocess
+from contextlib import nullcontext
 import cv2
 import torch
 import numpy as np
@@ -34,6 +35,7 @@ from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
 from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
 
+from preprocess_stereo._common import AsyncImageWriter, write_image
 from utils.utils_media import create_video_from_frames
 from utils.utils_vis import draw_glass_rect, draw_status_bar, C_CYAN, C_GREEN, C_RED, C_GOLD, C_WHITE, C_GRAY
 from utils.utils_io import load_cfg
@@ -70,6 +72,9 @@ class DINOSAMEngine:
     def __init__(self, cfg):
         self.cfg = cfg
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.amp_dtype = None
+        if self.device == "cuda":
+            self.amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         
         print(f"║ [System] Initializing Models on {self.device}...")
         self.processor = AutoProcessor.from_pretrained(self.cfg.dino_model_id)
@@ -78,19 +83,31 @@ class DINOSAMEngine:
         ckpt_path = hf_hub_download(repo_id=self.cfg.sam2_repo_id, filename=self.cfg.sam2_checkpoint_name)
         self.predictor = SAM2ImagePredictor(build_sam2(self.cfg.sam2_config, ckpt_path, device=self.device))
 
-    def predict_frame_internal(self, image_np, text_prompt):
+    def _autocast(self):
+        if self.amp_dtype is None:
+            return nullcontext()
+        return torch.amp.autocast("cuda", dtype=self.amp_dtype)
+
+    @torch.inference_mode()
+    def set_image(self, image):
+        with self._autocast():
+            self.predictor.set_image(image)
+
+    @torch.inference_mode()
+    def predict_frame_internal(self, image_np, text_prompt, *, box_threshold=None):
         """Internal prediction function using pre-set image in predictor."""
         image_pil = Image.fromarray(cv2.cvtColor(image_np, cv2.COLOR_BGR2RGB))
         W, H = image_pil.size
         
         inputs = self.processor(images=image_pil, text=text_prompt, return_tensors="pt").to(self.device)
-        with torch.no_grad():
+        with self._autocast():
             outputs = self.dino_model(**inputs)
         
-        logits = outputs.logits.sigmoid()[0]
-        boxes = outputs.pred_boxes[0]
+        logits = outputs.logits.float().sigmoid()[0]
+        boxes = outputs.pred_boxes.float()[0]
         
-        mask_filter = logits.max(-1)[0] > self.cfg.box_threshold
+        threshold = self.cfg.box_threshold if box_threshold is None else box_threshold
+        mask_filter = logits.max(-1)[0] > threshold
         filtered_logits = logits[mask_filter]
         filtered_boxes = boxes[mask_filter]
         
@@ -106,7 +123,8 @@ class DINOSAMEngine:
         x2, y2 = cx + 0.5 * w, cy + 0.5 * h
         input_boxes = torch.stack([x1, y1, x2, y2], dim=-1).cpu().numpy()
 
-        masks, _, _ = self.predictor.predict(box=input_boxes, multimask_output=False)
+        with self._autocast():
+            masks, _, _ = self.predictor.predict(box=input_boxes, multimask_output=False)
         
         combined_mask = np.any(masks.squeeze(), axis=0) if masks.ndim > 3 else masks.squeeze()
         if combined_mask.ndim > 2:
@@ -128,7 +146,7 @@ class DINOSAM:
         self.cfg = load_cfg(cfg_path)
         self.engine = DINOSAMEngine(self.cfg)
 
-    def _render_vis(self, img, mask, boxes, box_confs, avg_conf, latency, text_prompt):
+    def _render_vis(self, img, mask, boxes, box_confs, avg_conf, latency, text_prompt, box_threshold):
         """Render side-by-side visualization."""
         left_vis = img.copy()
         num_objects = 0
@@ -145,7 +163,7 @@ class DINOSAM:
         draw_glass_rect(heatmap_vis, (10, 10), (350, 240))
         font = cv2.FONT_HERSHEY_SIMPLEX
         
-        header_col = C_GREEN if avg_conf > self.cfg.box_threshold else C_GRAY
+        header_col = C_GREEN if avg_conf > box_threshold else C_GRAY
         cv2.putText(heatmap_vis, "DINO-SAM2 ANALYZER", (20, 30), font, 0.5, C_GOLD, 1, cv2.LINE_AA)
         status = "[SIGNAL ACTIVE]" if avg_conf > 0 else "[SEARCHING...]"
         cv2.putText(heatmap_vis, status, (20, 50), font, 0.4, header_col, 1, cv2.LINE_AA)
@@ -167,27 +185,28 @@ class DINOSAM:
 
         if image_np is None: return None
 
-        self.engine.predictor.set_image(image_np)
-        t_start = time.perf_counter()
-        mask, avg_conf, boxes, box_confs = self.engine.predict_frame_internal(image_np, prompt)
-        
-        if self.engine.device == "cuda": torch.cuda.synchronize()
-        latency = time.perf_counter() - t_start
+        self.engine.set_image(image_np)
+        mask, _, _, _ = self.engine.predict_frame_internal(image_np, prompt)
 
         mask_out = mask if mask is not None else np.zeros(image_np.shape[:2], dtype=np.uint8)
-        if save_path: cv2.imwrite(save_path, mask_out)
+        if save_path:
+            write_image(save_path, mask_out)
         return mask_out
     
 
-    def process_and_save(self, image_path, prompts_dict):
+    def process_and_save(self, image_path, prompts_dict, return_vis=True, *, box_threshold=None, image_writer=None):
         """Process multiple prompts and save individual/combined masks."""
         if not os.path.exists(image_path): return None, 0
         
         img = cv2.imread(image_path)
+        if img is None:
+            raise OSError(f"Could not read image: {image_path}")
         base_dir = os.path.dirname(image_path)
         combined_all_mask = np.zeros((img.shape[0], img.shape[1]), dtype=np.uint8)
+        save = write_image if image_writer is None else image_writer.submit
+        threshold = self.cfg.box_threshold if box_threshold is None else box_threshold
         
-        self.engine.predictor.set_image(img)
+        self.engine.set_image(img)
         last_vis = None
         prompts_count = 0 
 
@@ -196,18 +215,21 @@ class DINOSAM:
             prompts_count += 1 
 
             t_start = time.perf_counter()
-            mask, avg_conf, boxes, box_confs = self.engine.predict_frame_internal(img, prompt)
+            mask, avg_conf, boxes, box_confs = self.engine.predict_frame_internal(img, prompt, box_threshold=threshold)
             
-            if self.engine.device == "cuda": torch.cuda.synchronize()
-            latency = time.perf_counter() - t_start
+            if return_vis:
+                if self.engine.device == "cuda":
+                    torch.cuda.synchronize()
+                latency = time.perf_counter() - t_start
 
             mask_out = mask if mask is not None else np.zeros((img.shape[0], img.shape[1]), dtype=np.uint8)
-            cv2.imwrite(os.path.join(base_dir, f"mask_{key}.png"), mask_out)
+            save(os.path.join(base_dir, f"mask_{key}.png"), mask_out)
             combined_all_mask = cv2.bitwise_or(combined_all_mask, mask_out)
 
-            last_vis = self._render_vis(img, combined_all_mask, boxes, box_confs, avg_conf, latency, prompt)
+            if return_vis:
+                last_vis = self._render_vis(img, combined_all_mask, boxes, box_confs, avg_conf, latency, prompt, threshold)
             
-        cv2.imwrite(os.path.join(base_dir, "mask_arm_and_obj.png"), combined_all_mask)
+        save(os.path.join(base_dir, "mask_arm_and_obj.png"), combined_all_mask)
         return last_vis, prompts_count
 
     def cleanup(self):
@@ -234,12 +256,15 @@ if __name__ == "__main__":
     subdirs = sorted([d for d in os.listdir(os.path.join(args.input, "preprocess", "all_data")) if d.isdigit()])
     image_list = [os.path.join(args.input, "preprocess", "all_data", d, "rgb.png") for d in subdirs]
     print(f"║ [Info] DINOSAM Processing {len(image_list)} frames...")
-    for i, img_path in enumerate(tqdm(image_list, desc="DINO+SAM2 Pipeline")):
-        if not os.path.exists(img_path): continue
-        vis_dinosam = dinosam.process_and_save(img_path, cfg.dinosam_prompt)
-        processed_count += 1
-        if args.export_video:
-            frames_all_dinosam.append(vis_dinosam)
+    with AsyncImageWriter() as image_writer:
+        for img_path in tqdm(image_list, desc="DINO+SAM2 Pipeline"):
+            if not os.path.exists(img_path): continue
+            vis_dinosam, _ = dinosam.process_and_save(
+                img_path, cfg.dinosam_prompt, args.export_video, image_writer=image_writer,
+            )
+            processed_count += 1
+            if vis_dinosam is not None:
+                frames_all_dinosam.append(vis_dinosam)
 
     if args.export_video:
         create_video_from_frames(

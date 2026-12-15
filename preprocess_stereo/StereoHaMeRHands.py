@@ -210,7 +210,7 @@ class StereoHandSolver:
 
 
 class StereoHaMeRHandsGenerator:
-    def __init__(self, session, hand_cfg_path, stereo_cfg, camera, rig):
+    def __init__(self, session, hand_cfg_path, stereo_cfg, camera, rig, *, keep_models_loaded=False):
         from preprocess.HaMeRHands import HaMeRHandsGenerator
 
         self.session = Path(session)
@@ -218,7 +218,8 @@ class StereoHaMeRHandsGenerator:
         self.camera = camera
         self.rig = rig
         # Reuse detector selection, HaMeR, wrist/midpoint construction and sequence cleaning.
-        self.shared = HaMeRHandsGenerator(str(self.session), str(hand_cfg_path), camera)
+        self.shared = HaMeRHandsGenerator(str(self.session), str(hand_cfg_path), camera,
+                                          keep_models_loaded=keep_models_loaded)
         if not self.shared.hamer_model.is_available:
             raise RuntimeError("Stereo hands require HaMeR weights and its model dependencies")
         self.detector_name = self.shared._detector_name

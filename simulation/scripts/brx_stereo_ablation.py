@@ -132,7 +132,8 @@ def group_summary(group: Group, rows: list[dict], manifest: dict | None) -> tupl
                "per_policy_seed": per_seed, **counts,
                "median_wall_s": median(row["wall"] for row in valid) if valid else None,
                "failure_modes": dict(Counter(row["failure_reason"] for row in rows if not row["success"]))}
-    return summary, [{"idx": scene, "per_side": values} for scene, values in outcomes.items()]
+    return summary, [{"idx": scene, "per_side": {seed: {"success": bool(ok)} for seed, ok in values.items()}}
+                     for scene, values in outcomes.items()]
 
 
 def write_report(root: Path, run_errors: dict | None = None) -> dict:

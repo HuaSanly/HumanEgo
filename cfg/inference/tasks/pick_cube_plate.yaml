@@ -1,0 +1,8 @@
+ckpt: ../../../runs/pick_cube_plate/humanego_anchor/latest.pt
+anchor_key: obj1
+split_key: obj2
+shared_context: true
+split_x_ratio: 0.5
+object_prompts:
+  obj1: a blue-green plate .
+  obj2: a red block .

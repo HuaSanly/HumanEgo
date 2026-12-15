@@ -78,7 +78,10 @@ class SafeWithdrawal:
         self.obstacles = np.unique(np.r_[self.obstacles, handles]).astype(int)
         self.container = env.obj_bodies["container"]
         self.container_geoms = np.flatnonzero((self.m.geom_bodyid == self.container) & active)
-        self.box = np.asarray(self.props["container"]["size"]) / 2
+        container = self.props["container"]
+        self.box = np.asarray(container["size"]) / 2
+        if container["kind"] != "plate":
+            self.box += [0.005, 0.021, 0.0]  # plastic container rim and handles
         other_robot_geoms = self.obstacles[np.isin(self.m.geom_bodyid[self.obstacles], list(same_model))]
         self.carried_obstacles = np.union1d(self.container_geoms, other_robot_geoms)
 
@@ -151,8 +154,7 @@ class SafeWithdrawal:
         self.open_geometry = previous
         centre = self.d.xpos[self.container]
         rotation = self.d.xmat[self.container].reshape(3, 3)
-        # Conservative horizontal container bounds include the rim and handles.
-        extent = abs(rotation) @ (self.box + [0.005, 0.021, 0.0])
+        extent = abs(rotation) @ self.box
         lower, upper = centre - extent, centre + extent
         bounds = np.asarray(bounds)
         for index in range(len(self.distal_geoms)):

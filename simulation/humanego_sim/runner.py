@@ -1007,7 +1007,7 @@ class EpisodeRunner:
                                 for y in (-half[1], half[1]) for z in (-half[2], half[2])])
             relative = world_in_container @ env.body_T_world(cube_name)
             local = corners @ relative[:3, :3].T + relative[:3, 3]
-            if container.get("shape") == "rounded":
+            if container.get("kind") == "plate" or container.get("shape") == "rounded":
                 from .container import contains_points
                 inside = contains_points(local, container)
             else:

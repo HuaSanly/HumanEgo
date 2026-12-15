@@ -1,0 +1,26 @@
+base_config: pick_cube_brx.yaml
+
+policy:
+  ckpt: ./runs/pick_cube_plate/humanego_anchor/latest.pt
+
+scene:
+  objects:
+    container:
+      kind: plate
+      role: obj1
+      pose: [0.44, 0.0, 0.0]
+      R: 0.1225
+      H: 0.03
+      r_well: 0.08
+      t: 0.0045
+      foot_h: 0.004
+      size: [0.245, 0.245, 0.03]
+      wall: 0.0085
+      mass: 0.45
+      friction: [0.4, 0.01, 0.001]
+      rgba: [0.45, 0.72, 0.75, 1.0]
+      specular: 0.25
+      shininess: 0.35
+
+evaluation:
+  sampling: eval_pick_cube_plate_brx.yaml

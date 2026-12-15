@@ -362,16 +362,8 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
                         mc.scale = [sc, sc, sc]
 
     if not pick_cube:
-        with open(os.path.join(ASSETS, "objects", "plate", "plate_meta.json")) as f:
-            pm = json.load(f)
-        me = spec.add_mesh()
-        me.name = "plate_vis"
-        me.file = "objects/plate/plate.obj"
-        mm = spec.add_material()
-        mm.name = "plate_mat"
-        mm.rgba = pm["rgba"]
-        mm.specular = 0.25
-        mm.shininess = 0.35
+        pm = _plate_metadata()
+        _add_plate_assets(spec, pm)
 
     wb = spec.worldbody
 
@@ -600,47 +592,10 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
         pb.quat = yaw_quat(pyaw)
         fj = pb.add_freejoint()
         fj.name = "plate_free"
-        g = pb.add_geom()
-        g.name = "plate_vis"
-        g.type = mujoco.mjtGeom.mjGEOM_MESH
-        g.meshname = "plate_vis"
-        g.material = "plate_mat"
-        g.group = G_OBJECT
-        g.contype = 0
-        g.conaffinity = 0
-        g.density = 0
-        Rr, H, rw, tt, fh = pm["R"], pm["H"], pm["r_well"], pm["t"], pm["foot_h"]
-        gw = pb.add_geom()
-        gw.name = "plate_well"
-        gw.type = mujoco.mjtGeom.mjGEOM_CYLINDER
-        gw.size = [rw + 0.004, (fh + tt) / 2, 0]
-        gw.pos = [0, 0, (fh + tt) / 2]
-        gw.group = G_COLLISION
-        gw.rgba = [0, 0, 1, 0]
-        n_seg = 28
-        z0, z1 = fh + tt, H
-        slope = np.arctan2(z1 - z0, Rr - rw)
-        L = np.hypot(Rr - rw, z1 - z0)
-        r_mid = 0.5 * (Rr + rw)
-        half_w = np.pi * r_mid / n_seg + 0.002
-        for i in range(n_seg):
-            a = 2 * np.pi * i / n_seg
-            Rm = R.from_euler("zy", [a, -slope]).as_matrix()
-            gr = pb.add_geom()
-            gr.name = f"plate_rim{i}"
-            gr.type = mujoco.mjtGeom.mjGEOM_BOX
-            gr.size = [L / 2, half_w, 0.0025]
-            gr.pos = [r_mid * np.cos(a), r_mid * np.sin(a), 0.5 * (z0 + z1) - 0.0025]
-            gr.quat = _quat_wxyz(Rm)
-            gr.group = G_COLLISION
-            gr.rgba = [0, 0, 1, 0]
-        plate_vol = np.pi * (rw + 0.004) ** 2 * (fh + tt) + n_seg * (L * 2 * half_w * 0.005)
-        for gg in pb.geoms:
-            if gg.name.startswith("plate_well") or gg.name.startswith("plate_rim"):
-                gg.density = float(phys.get("plate_mass", 0.45)) / plate_vol
-                if "plate_friction" in phys:             # plastic plate (MuJoCo default 1 otherwise)
-                    gg.friction = [float(phys["plate_friction"]), 0.005, 0.0001]
-        obj_meta["plate"] = {"kind": "plate", "R": Rr, "H": H}
+        friction = ([float(phys["plate_friction"]), 0.005, 0.0001]
+                    if "plate_friction" in phys else None)
+        _add_plate_geoms(pb, pm, float(phys.get("plate_mass", 0.45)), friction)
+        obj_meta["plate"] = {"kind": "plate", "R": pm["R"], "H": pm["H"]}
 
     # ---------------- write ----------------
     os.makedirs(os.path.join(ASSETS, "scenes"), exist_ok=True)
@@ -694,6 +649,16 @@ def pick_cube_objects(cfg: dict, mode: Optional[str] = None) -> dict:
     if "container" not in objects:
         raise ValueError("pick_cube requires a shared container")
     active = {"container": objects["container"]}
+    plate = active["container"]
+    if plate.get("kind") == "plate":
+        for key, value in _plate_metadata().items():
+            plate.setdefault(key, value)
+        scale = float(plate.setdefault("scale", 1.0))
+        diameter = 2 * plate["R"] * scale
+        plate.setdefault("size", [diameter, diameter, plate["H"] * scale])
+        plate.setdefault("wall", (plate["foot_h"] + plate["t"]) * scale)
+        plate.setdefault("mass", 0.45)
+        plate.setdefault("friction", [0.4, 0.01, 0.001])
     for side in ("right", "left") if mode == "bimanual" else ("right",):
         key = f"cube_{side}"
         for name, obj in objects.items():
@@ -711,6 +676,71 @@ def pick_cube_name(side: str, object_names: Collection[str]) -> str:
     return name if name in object_names else "cube"
 
 
+def _plate_metadata() -> dict:
+    with open(os.path.join(ASSETS, "objects", "plate", "plate_meta.json"), encoding="utf-8") as file:
+        return json.load(file)
+
+
+def _add_plate_assets(spec, plate: dict) -> None:
+    mesh = spec.add_mesh()
+    mesh.name = "plate_vis"
+    mesh.file = "objects/plate/plate.obj"
+    scale = float(plate.get("scale", 1.0))
+    if scale != 1.0:
+        mesh.scale = [scale] * 3
+    material = spec.add_material()
+    material.name = "plate_mat"
+    material.rgba = plate["rgba"]
+    material.specular = float(plate.get("specular", 0.25))
+    material.shininess = float(plate.get("shininess", 0.35))
+
+
+def _add_plate_geoms(body, plate: dict, mass: float, friction, z_offset: float = 0.0) -> None:
+    scale = float(plate.get("scale", 1.0))
+    radius, height, well, thickness, foot = (plate[key] * scale for key in ("R", "H", "r_well", "t", "foot_h"))
+    visual = body.add_geom()
+    visual.name = "plate_vis"
+    visual.type = mujoco.mjtGeom.mjGEOM_MESH
+    visual.meshname = "plate_vis"
+    visual.material = "plate_mat"
+    visual.pos = [0, 0, z_offset]
+    visual.group = G_OBJECT
+    visual.contype = visual.conaffinity = 0
+    visual.density = 0
+    if z_offset:
+        visual.mass = 0
+    floor = foot + thickness
+    well_contact_radius = well + 0.004 * scale
+    well_geom = body.add_geom()
+    well_geom.name = "plate_well"
+    well_geom.type = mujoco.mjtGeom.mjGEOM_CYLINDER
+    well_geom.size = [well_contact_radius, floor / 2, 0]
+    well_geom.pos = [0, 0, floor / 2 + z_offset]
+    contacts = [well_geom]
+    segments = 28
+    slope = np.arctan2(height - floor, radius - well)
+    length = np.hypot(radius - well, height - floor)
+    radius_mid = 0.5 * (radius + well)
+    half_width = np.pi * radius_mid / segments + 0.002 * scale
+    half_thickness = 0.0025 * scale
+    rim_z = 0.5 * (floor + height) - half_thickness + z_offset
+    # Tilt about each segment's radial frame in pick_cube. Preserve serve_bread contacts.
+    axes = "ZY" if z_offset else "zy"
+    for i in range(segments):
+        angle = 2 * np.pi * i / segments
+        rotation = R.from_euler(axes, [angle, -slope]).as_matrix()
+        contacts.append(_add_box(body, f"plate_rim{i}", [length / 2, half_width, half_thickness],
+                                 [radius_mid * np.cos(angle), radius_mid * np.sin(angle), rim_z],
+                                 quat=_quat_wxyz(rotation)))
+    volume = np.pi * well_contact_radius ** 2 * floor + segments * (length * 2 * half_width * (2 * half_thickness))
+    for geom in contacts:
+        geom.group = G_COLLISION
+        geom.rgba = [0, 0, 1, 0]
+        geom.density = mass / volume
+        if friction is not None:
+            geom.friction = friction
+
+
 def _add_pick_cube(spec, worldbody, objects: dict, surface_z: float = 0.0) -> dict:
     meta = {}
     for name, obj in objects.items():
@@ -724,6 +754,15 @@ def _add_pick_cube(spec, worldbody, objects: dict, surface_z: float = 0.0) -> di
         body.pos = [x, y, surface_z + half[2] + 0.0008]
         body.quat = yaw_quat(yaw)
         body.add_freejoint().name = f"{name}_free"
+        if obj["kind"] == "plate":
+            scale = float(obj["scale"])
+            _add_plate_assets(spec, obj)
+            # The shared mesh has a bottom origin, while pick_cube uses the vertical center.
+            _add_plate_geoms(body, obj, float(obj["mass"]), obj["friction"], z_offset=-half[2])
+            meta[name] = {"kind": "plate", "extents": size.tolist(), "role": obj["role"],
+                          "R": obj["R"] * scale, "H": obj["H"] * scale, "r_well": obj["r_well"] * scale,
+                          "floor_z_local": -half[2] + (obj["foot_h"] + obj["t"]) * scale}
+            continue
         if obj["kind"] == "container":
             wall = float(obj["wall"])
             if not 0 < wall < min(half):

@@ -16,8 +16,14 @@ def rounded_outline(half: np.ndarray, radius: float, steps: int = 8) -> np.ndarr
 
 
 def contains_points(points: np.ndarray, obj: dict, tolerance: float = 0.001) -> bool:
-    """Test all cube corners against the tapered, rounded inner cavity."""
+    """Test cube placement against the destination's floor and footprint."""
     half = np.asarray(obj["size"]) / 2
+    if obj.get("kind") == "plate":
+        bottom = float(points[:, 2].min())
+        floor = -half[2] + float(obj.get("wall", 0.0085))
+        return bool(floor - 0.003 <= bottom <= half[2] + 0.015
+                    and points[:, 2].mean() < half[2] + 0.10
+                    and contains_xy(points, obj, tolerance))
     wall = float(obj["wall"])
     if points[:, 2].min() < -half[2] + wall - 0.003 or points[:, 2].max() > half[2] + 0.003:
         return False
@@ -26,6 +32,9 @@ def contains_points(points: np.ndarray, obj: dict, tolerance: float = 0.001) -> 
 
 def contains_xy(points: np.ndarray, obj: dict, tolerance: float = 0.001) -> bool:
     """Check horizontal clearance at each height; negative tolerance adds a margin."""
+    if obj.get("kind") == "plate":
+        radius = float(obj["R"]) * float(obj.get("scale", 1.0)) if "R" in obj else obj["size"][0] / 2
+        return bool(np.all(np.linalg.norm(points[:, :2], axis=1) <= radius + tolerance))
     half = np.asarray(obj["size"]) / 2
     wall = float(obj["wall"])
     if obj.get("shape") != "rounded":

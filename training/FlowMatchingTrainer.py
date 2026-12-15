@@ -277,8 +277,11 @@ def get_dataset_stats(mps_paths: list, cfg: TrainConfig) -> dict:
         sessions=[MPSSessions(p) for p in mps_paths],
         single_hand=cfg.single_hand, single_hand_side=cfg.single_hand_side,
         centric_mode=cfg.centric_mode, frame_mode=cfg.frame_mode,
-        action_mode=cfg.action_mode, img_name=cfg.img_name,
+        action_mode=cfg.action_mode, img_name=None,
         max_ict=cfg.max_ict,
+        hand_tracking_method=cfg.hand_tracking_method,
+        use_legacy_image_loading=cfg.use_legacy_image_loading,
+        use_pcd_features=False, preload_images=False,
         enable_augmentation=False, stats=None
     )
     all_pos =[]
@@ -286,8 +289,7 @@ def get_dataset_stats(mps_paths: list, cfg: TrainConfig) -> dict:
     step = max(1, num_samples // 10000) 
     
     for i in tqdm(range(0, num_samples, step), desc="Collecting Positions"):
-        state = tmp_ds[i]["x_ict"]
-        mask = tmp_ds[i]["ict_mask"]
+        state, mask = tmp_ds.get_ict_only(i)
         
         # Robustly find Hand tokens (TypeID == 1.0 or 2.0)
         for j in range(state.shape[0]):

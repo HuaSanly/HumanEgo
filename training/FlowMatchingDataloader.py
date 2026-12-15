@@ -16,11 +16,17 @@ Features & Ablations Supported:
 
 from __future__ import annotations
 
-import os
+import hashlib
 import json
+import math
+import os
 import random
+import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Optional, Tuple, Any, Dict
+from uuid import uuid4
 
 import numpy as np
 import cv2
@@ -167,6 +173,7 @@ class FlowMatchingDataloader(Dataset):
         # --- Legacy Compatibility Switches ---
         use_legacy_image_loading: bool = False,   # True: read from JSON abs path at original res
         use_legacy_rng: bool = False,             # True: deterministic RNG per sample (seed + idx*N)
+        preload_images: bool = True,
     ):
         super().__init__()
         assert pred_horizon >= 1, "pred_horizon must be >= 1"
@@ -212,7 +219,19 @@ class FlowMatchingDataloader(Dataset):
         self.ict_dim = 20 if self.single_hand else 29
 
         self.samples: List[str] = []
+        self._sample_keys: List[Tuple[int, int]] = []
+        self._session_frames: Dict[int, Dict[int, Optional[dict]]] = {}
+        self._session_by_data_dir: Dict[str, int] = {}
         self._build_index()
+
+        self._image_caches: Dict[int, Tuple[Path, Dict[str, int], tuple]] = {}
+        self._mmap_handles: Dict[int, Optional[np.memmap]] = {}
+        self._mmap_pid = os.getpid()
+        if self.img_name and preload_images:
+            with ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 4)) as pool:
+                for session_idx, cache in enumerate(pool.map(self._prepare_image_cache, range(len(self.sessions)))):
+                    if cache is not None:
+                        self._image_caches[session_idx] = cache
 
         print(f"[FlowMatchingDataloader] Built {len(self.samples)} samples.")
         print(f"  - Hand Method  : {self.hand_tracking_method} (key='{self.hand_entity_key}')")
@@ -230,22 +249,66 @@ class FlowMatchingDataloader(Dataset):
     # ---------------------
     def _build_index(self):
         self.samples.clear()
-        for spec in self.sessions:
-            all_data_dir = os.path.join(spec.mps_path, "preprocess", "all_data")
-            if not os.path.isdir(all_data_dir):
-                continue
+        self._sample_keys.clear()
+        self._session_frames.clear()
+        data_dirs = [os.path.join(spec.mps_path, "preprocess", "all_data") for spec in self.sessions]
+        self._session_by_data_dir = {os.path.abspath(path): i for i, path in enumerate(data_dirs)}
 
-            frame_names = sorted([d for d in os.listdir(all_data_dir) if d.isdigit()])
+        def load_session(all_data_dir: str):
+            frames = {}
+            samples = []
+            if not os.path.isdir(all_data_dir):
+                return frames, samples
+
+            frame_names = sorted(d for d in os.listdir(all_data_dir) if d.isdigit())
             for fn in frame_names:
                 jpath = os.path.join(all_data_dir, fn, JSON_NAME)
                 if not os.path.exists(jpath):
                     continue
 
+                frame_id = int(fn)
                 d0 = read_json(jpath)
-                if d0 is None or not self._frame_has_required_fields(d0):
-                    continue
+                if self._frame_has_required_fields(d0):
+                    samples.append((jpath, frame_id))
+                frames[frame_id] = self._compact_frame(d0) if isinstance(d0, dict) else None
+            return frames, samples
 
-                self.samples.append(jpath)
+        with ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 4)) as pool:
+            for session_idx, (frames, samples) in enumerate(pool.map(load_session, data_dirs)):
+                self._session_frames[session_idx] = frames
+                for jpath, frame_id in samples:
+                    self.samples.append(jpath)
+                    self._sample_keys.append((session_idx, frame_id))
+
+    def _compact_frame(self, d: dict) -> dict:
+        def select(data, keys):
+            if not isinstance(data, dict):
+                return data
+            return {key: data[key] for key in keys if key in data}
+
+        frame = select(d, ("metadata", "obs", "entities"))
+        if isinstance(frame.get("metadata"), dict):
+            metadata = select(frame["metadata"], ("idx", "w", "h", "k", "c2w", "anchor_key", "is_finished", "world_transforms"))
+            if "world_transforms" in metadata:
+                metadata["world_transforms"] = select(metadata["world_transforms"], ("virtual_static_anchor", "cam0"))
+            frame["metadata"] = metadata
+        if "obs" in frame:
+            obs_keys = ("rgb_path", "rgb_WoArm_WArmObjKpts_path")
+            if self.use_pcd_features:
+                obs_keys += ("objects_kpts",)
+            obs = select(frame["obs"], obs_keys)
+            if isinstance(obs, dict) and isinstance(obs.get("objects_kpts"), dict):
+                obs["objects_kpts"] = {key: select(kpts, ("world",)) for key, kpts in obs["objects_kpts"].items()}
+            frame["obs"] = obs
+        if isinstance(frame.get("entities"), dict):
+            entities = select(frame["entities"], (self.hand_entity_key, "objects"))
+            hands = entities.get(self.hand_entity_key)
+            if isinstance(hands, dict):
+                entities[self.hand_entity_key] = {side: select(hand, ("T_hand_to_world", "grasp")) for side, hand in hands.items()}
+            if isinstance(entities.get("objects"), dict):
+                entities["objects"] = {key: select(obj, ("T_obj_to_world",)) for key, obj in entities["objects"].items()}
+            frame["entities"] = entities
+        return frame
 
     def _frame_has_required_fields(self, d: dict) -> bool:
         if not isinstance(d, dict): return False
@@ -308,7 +371,9 @@ class FlowMatchingDataloader(Dataset):
     # ---------------------
     # ICT Building
     # ---------------------
-    def _build_ict(self, d: dict, T_w2ref: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _build_ict(
+        self, d: dict, T_w2ref: np.ndarray, *, build_pcd: bool = True
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], np.ndarray]:
         tokens = []
         pcds =[]
         
@@ -317,7 +382,7 @@ class FlowMatchingDataloader(Dataset):
         if hands is None: hands = {}  # null means method not generated
         objs = ents.get("objects", {})
         anchor_key = d["metadata"].get("anchor_key", "obj1")
-        obs_kpts = d.get("obs", {}).get("objects_kpts", {})
+        obs_kpts = d.get("obs", {}).get("objects_kpts", {}) if build_pcd else {}
 
         T_hL_w = np.array(hands["left"]["T_hand_to_world"]) if "left" in hands else None
         T_hR_w = np.array(hands["right"]["T_hand_to_world"]) if "right" in hands else None
@@ -353,11 +418,13 @@ class FlowMatchingDataloader(Dataset):
                 tok = np.concatenate([[type_id], pose_in_ref, hand_in_hand, [grasp]])
                 tokens.append(tok.astype(np.float32))
 
-                p_hand_ref = (T_w2ref @ T_h_w)[:3, 3]
-                pcds.append(self._pad_point_cloud(np.array([p_hand_ref])))
+                if build_pcd:
+                    p_hand_ref = (T_w2ref @ T_h_w)[:3, 3]
+                    pcds.append(self._pad_point_cloud(np.array([p_hand_ref])))
             else:
                 tokens.append(np.zeros(self.ict_dim, dtype=np.float32))
-                pcds.append(np.zeros((MAX_PTS_PER_ENTITY, 3), dtype=np.float32))
+                if build_pcd:
+                    pcds.append(np.zeros((MAX_PTS_PER_ENTITY, 3), dtype=np.float32))
 
         if self.use_object_tokens:
             # 2. Add Anchor Object Token
@@ -369,9 +436,10 @@ class FlowMatchingDataloader(Dataset):
                 tok = np.concatenate([[TYPE_OBJ_ANCHOR], pose_in_ref, hand_in_anc, [-1.0]])
                 tokens.append(tok.astype(np.float32))
 
-                pts_w = np.array(obs_kpts.get(anchor_key, {}).get("world", []))
-                pts_ref = (T_w2ref[:3, :3] @ pts_w.T).T + T_w2ref[:3, 3] if len(pts_w) > 0 else np.array([(T_w2ref @ T_anc_w)[:3, 3]])
-                pcds.append(self._pad_point_cloud(pts_ref))
+                if build_pcd:
+                    pts_w = np.array(obs_kpts.get(anchor_key, {}).get("world", []))
+                    pts_ref = (T_w2ref[:3, :3] @ pts_w.T).T + T_w2ref[:3, 3] if len(pts_w) > 0 else np.array([(T_w2ref @ T_anc_w)[:3, 3]])
+                    pcds.append(self._pad_point_cloud(pts_ref))
 
             # 3. Add Other Object Tokens
             for k, v in objs.items():
@@ -383,24 +451,33 @@ class FlowMatchingDataloader(Dataset):
                 tok = np.concatenate([[TYPE_OBJ_OTHER], pose_in_ref, hand_in_obj, [-1.0]])
                 tokens.append(tok.astype(np.float32))
 
-                pts_w = np.array(obs_kpts.get(k, {}).get("world", []))
-                pts_ref = (T_w2ref[:3, :3] @ pts_w.T).T + T_w2ref[:3, 3] if len(pts_w) > 0 else np.array([(T_w2ref @ T_obj_w)[:3, 3]])
-                pcds.append(self._pad_point_cloud(pts_ref))
+                if build_pcd:
+                    pts_w = np.array(obs_kpts.get(k, {}).get("world", []))
+                    pts_ref = (T_w2ref[:3, :3] @ pts_w.T).T + T_w2ref[:3, 3] if len(pts_w) > 0 else np.array([(T_w2ref @ T_obj_w)[:3, 3]])
+                    pcds.append(self._pad_point_cloud(pts_ref))
 
         # 4. Final Padding & Masking
         state = np.zeros((self.max_ict, self.ict_dim), dtype=np.float32)
-        pcd_state = np.zeros((self.max_ict, MAX_PTS_PER_ENTITY, 3), dtype=np.float32)
+        pcd_state = np.zeros((self.max_ict, MAX_PTS_PER_ENTITY, 3), dtype=np.float32) if build_pcd else None
         mask = np.zeros(self.max_ict, dtype=bool)
         n_tok = min(len(tokens), self.max_ict)
         
         for i in range(n_tok):
             if tokens[i][0] == TYPE_PAD: continue
             state[i] = tokens[i]
-            pcd_state[i] = pcds[i]
+            if pcd_state is not None:
+                pcd_state[i] = pcds[i]
             if tokens[i][0] != TYPE_PAD: 
                 mask[i] = True
 
         return state, pcd_state, mask
+
+    def get_ict_only(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Build unaugmented ICT tokens and their mask for dataset statistics."""
+        session_idx, frame_id = self._sample_keys[idx]
+        d0 = self._session_frames[session_idx][frame_id]
+        state, _, mask = self._build_ict(d0, self._get_T_w2ref(d0), build_pcd=False)
+        return torch.from_numpy(state), torch.from_numpy(mask)
 
     # ---------------------
     # Legacy Sub-step Interpolation Helpers
@@ -443,7 +520,19 @@ class FlowMatchingDataloader(Dataset):
     # ---------------------
     # Aux Targets & Trajectory Building
     # ---------------------
-    def _build_targets(self, json_path0: str, T_w2ref_base: np.ndarray, idx: int, stride: int, d0: dict) -> Dict[str, torch.Tensor]:
+    def _build_targets(
+        self, json_path0: str, T_w2ref_base: np.ndarray, idx: int, stride: int, d0: dict,
+        *, sample_key: Optional[Tuple[int, int]] = None,
+    ) -> Dict[str, torch.Tensor]:
+        if sample_key is None:
+            # The evaluator supplies a JSON path directly, including for non-sample frames.
+            frame_dir = os.path.dirname(json_path0)
+            sample_key = (
+                self._session_by_data_dir[os.path.abspath(os.path.dirname(frame_dir))],
+                int(os.path.basename(frame_dir)),
+            )
+        session_idx, frame_id = sample_key
+        frames = self._session_frames[session_idx]
         K = self.pred_horizon
         
         # Dual-Hand dynamic dimension mapping
@@ -481,8 +570,7 @@ class FlowMatchingDataloader(Dataset):
         latched_T_obj_in_hand = None
 
         for k in range(1, K + 1):
-            fut_idx = k * stride 
-            dk = read_json(self._get_future_json_path(json_path0, fut_idx))
+            dk = frames.get(frame_id + k * stride)
             
             # Forward Fill if JSON is missing
             if not dk:
@@ -606,23 +694,192 @@ class FlowMatchingDataloader(Dataset):
     # ---------------------
     # Images Loader
     # ---------------------
-    def _load_image_tensor(self, d0: dict, idx: int) -> torch.Tensor:
+    def _image_path(self, d: dict) -> Optional[str]:
+        if self.use_legacy_image_loading:
+            return d.get("obs", {}).get("rgb_WoArm_WArmObjKpts_path", "")
+        return os.path.join(os.path.dirname(d["obs"]["rgb_path"]), self.img_name)
+
+    def _prepare_image_cache(self, session_idx: int) -> Optional[Tuple[Path, Dict[str, int], tuple]]:
+        frames = self._session_frames[session_idx]
+        if not frames:
+            return None
+
+        session = self.sessions[session_idx]
+        cache_dir = Path(os.path.abspath(session.mps_path)) / "preprocess" / ".train_img_cache"
+        use_rrc = self.enable_augmentation and self.enable_aug_rrc
+        cache_h, cache_w = self.H, self.W
+        if use_rrc:
+            scale = 1.0 / math.sqrt(AUG_RRC_SCALE[0])
+            cache_h = math.ceil(self.H * scale / 2) * 2
+            cache_w = math.ceil(self.W * scale / 2) * 2
+
+        sources = {}
+        for frame_id, d in frames.items():
+            try:
+                path = self._image_path(d) if d is not None else ""
+            except (KeyError, TypeError, AttributeError):
+                path = ""
+            sources[str(frame_id)] = os.path.abspath(path) if path else ""
+        frame_to_slot = {frame_id: slot for slot, frame_id in enumerate(sources)}
+
+        def source_signature():
+            signature = dict.fromkeys(sources)
+            for frame_id, path in sources.items():
+                if path:
+                    try:
+                        stat = os.stat(path)
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    signature[frame_id] = [stat.st_size, stat.st_mtime_ns]
+            return signature
+
+        try:
+            signature = source_signature()
+            # Generations have distinct paths so existing workers keep their original slot layout.
+            digest = hashlib.sha256(json.dumps([sources, signature]).encode("utf-8")).hexdigest()
+            mode = "legacy" if self.use_legacy_image_loading else "named"
+            resize_mode = "rrc" if use_rrc else "fixed"
+            name = re.sub(r"[^a-zA-Z0-9_.-]", "_", self.img_name)[:48]
+            stem = f"v1-{mode}-{resize_mode}-{name}-{cache_h}x{cache_w}-{digest}"
+            for meta_path in cache_dir.glob(f"{stem}-*.meta.json"):
+                try:
+                    with meta_path.open(encoding="utf-8") as f:
+                        meta = json.load(f)
+                    if (meta["version"] != 1 or meta["signature"] != signature
+                            or meta["frame_to_slot"] != frame_to_slot):
+                        continue
+                    h, w = meta["cache_h"], meta["cache_w"]
+                    if not (0 < h <= cache_h and 0 < w <= cache_w):
+                        continue
+                    if not use_rrc and (h, w) != (cache_h, cache_w):
+                        continue
+                    shape = (len(sources), h, w, 3)
+                    npy_path = cache_dir / f"{stem}-{h}x{w}.npy"
+                    images = self._open_image_cache(npy_path, shape)
+                    del images
+                    return npy_path, frame_to_slot, shape
+                except (FileNotFoundError, EOFError, ValueError, KeyError, TypeError):
+                    continue
+
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp_stem = f".tmp.{os.getpid()}.{uuid4().hex}"
+            tmp_npy, tmp_meta = (cache_dir / f"{tmp_stem}.{ext}" for ext in ("npy", "json"))
+            try:
+                h, w = cache_h, cache_w
+                while True:
+                    shape = (len(sources), h, w, 3)
+                    native_h, native_w = self._write_image_cache(tmp_npy, shape, sources, signature, use_rrc)
+                    if (native_h, native_w) == (h, w):
+                        break
+                    # A session can contain source images smaller than the requested RRC cache.
+                    h, w = native_h, native_w
+
+                if source_signature() != signature:
+                    raise OSError("source images changed during cache creation")
+
+                npy_path = cache_dir / f"{stem}-{h}x{w}.npy"
+                meta_path = cache_dir / f"{stem}-{h}x{w}.meta.json"
+                with tmp_meta.open("w", encoding="utf-8") as f:
+                    json.dump({
+                        "version": 1, "cache_h": h, "cache_w": w,
+                        "frame_to_slot": frame_to_slot, "signature": signature,
+                    }, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_npy, npy_path)
+                os.replace(tmp_meta, meta_path)
+                return npy_path, frame_to_slot, shape
+            finally:
+                tmp_npy.unlink(missing_ok=True)
+                tmp_meta.unlink(missing_ok=True)
+        except (OSError, ValueError, cv2.error) as exc:
+            reason = str(exc).partition("\n")[0]
+            print(f"[FlowMatchingDataloader] Image cache unavailable for {session.mps_path}: {reason}")
+            return None
+
+    @staticmethod
+    def _write_image_cache(
+        path: Path, shape: tuple, sources: dict, signature: dict, use_rrc: bool
+    ) -> Tuple[int, int]:
+        _, h, w, _ = shape
+        native_h, native_w = h, w
+        empty_frame = bytes(h * w * 3)
+        # Buffered writes report disk-full errors before the cache is published.
+        with path.open("wb") as f:
+            np.lib.format.write_array_header_1_0(f, {"descr": "|u1", "fortran_order": False, "shape": shape})
+            for frame_id, img_path in sources.items():
+                if signature[frame_id] is None:
+                    if (native_h, native_w) == (h, w):
+                        f.write(empty_frame)
+                    continue
+                bgr = cv2.imread(img_path, cv2.IMREAD_COLOR)
+                if bgr is None:
+                    raise OSError(f"could not decode image {img_path}")
+                if use_rrc:
+                    native_h = min(native_h, bgr.shape[0])
+                    native_w = min(native_w, bgr.shape[1])
+                if (native_h, native_w) != (h, w):
+                    continue
+                if bgr.shape[:2] != (h, w):
+                    bgr = cv2.resize(bgr, (w, h), interpolation=cv2.INTER_LINEAR)
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                f.write(memoryview(rgb).cast("B"))
+            if (native_h, native_w) == (h, w):
+                f.flush()
+                os.fsync(f.fileno())
+        return native_h, native_w
+
+    @staticmethod
+    def _open_image_cache(path: Path, shape: tuple) -> np.memmap:
+        images = np.load(path, mmap_mode="r")
+        if (not isinstance(images, np.memmap) or images.shape != shape
+                or images.dtype != np.uint8 or not images.flags.c_contiguous):
+            raise ValueError(f"Invalid image cache format at {path}")
+        return images
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_mmap_handles"] = {}
+        return state
+
+    def _cached_image(self, session_idx: Optional[int], frame_id: Optional[int]) -> Optional[np.ndarray]:
+        cache = self._image_caches.get(session_idx)
+        if cache is None:
+            return None
+        path, frame_to_slot, shape = cache
+        slot = frame_to_slot.get(str(frame_id))
+        if slot is None:
+            return None
+
+        pid = os.getpid()
+        if self._mmap_pid != pid:
+            self._mmap_handles.clear()
+            self._mmap_pid = pid
+        if session_idx not in self._mmap_handles:
+            try:
+                self._mmap_handles[session_idx] = self._open_image_cache(path, shape)
+            except (OSError, EOFError, ValueError) as exc:
+                reason = str(exc).partition("\n")[0]
+                print(f"[FlowMatchingDataloader] Image cache unavailable at {path}: {reason}")
+                self._mmap_handles[session_idx] = None
+        images = self._mmap_handles[session_idx]
+        return np.array(images[slot], copy=True) if images is not None else None
+
+    def _load_image_tensor(
+        self, d0: dict, idx: int, *, session_idx: Optional[int] = None, frame_id: Optional[int] = None
+    ) -> torch.Tensor:
         if not self.img_name:
             return torch.zeros((3, self.H, self.W), dtype=torch.float32)
 
-        # --- Path Resolution ---
-        if self.use_legacy_image_loading:
-            # Legacy: read absolute path from JSON, load at original resolution
-            img_path = d0.get("obs", {}).get("rgb_WoArm_WArmObjKpts_path", "")
-            md = d0.get("metadata", {})
-            h0 = int(md.get("h", 640) or 640)
-            w0 = int(md.get("w", 640) or 640)
+        rgb = self._cached_image(session_idx, frame_id)
+        if rgb is None:
+            img_path = self._image_path(d0)
+            h0, w0 = self.H, self.W
+            if self.use_legacy_image_loading:
+                md = d0.get("metadata", {})
+                h0 = int(md.get("h", 640) or 640)
+                w0 = int(md.get("w", 640) or 640)
             rgb = cv2.cvtColor(safe_imread_rgb(img_path, h0, w0), cv2.COLOR_BGR2RGB)
-        else:
-            # New: construct path from frame_dir + img_name, load at target resolution
-            frame_dir = os.path.dirname(d0["obs"]["rgb_path"])
-            img_path = os.path.join(frame_dir, self.img_name)
-            rgb = cv2.cvtColor(safe_imread_rgb(img_path, self.H, self.W), cv2.COLOR_BGR2RGB)
 
         # --- RNG Strategy ---
         def _make_rng(salt: int) -> np.random.RandomState:
@@ -638,7 +895,8 @@ class FlowMatchingDataloader(Dataset):
                 rgb = rgb[y:y+h, x:x+w]
 
         # --- Final Resize ---
-        rgb = cv2.resize(rgb, (self.W, self.H), interpolation=cv2.INTER_LINEAR)
+        if rgb.shape[:2] != (self.H, self.W):
+            rgb = cv2.resize(rgb, (self.W, self.H), interpolation=cv2.INTER_LINEAR)
         rgb_f = rgb.astype(np.float32) / 255.0
 
         # --- Cutout ---
@@ -659,7 +917,10 @@ class FlowMatchingDataloader(Dataset):
     # ---------------------
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         json_path0 = self.samples[idx]
-        d0 = read_json(json_path0)
+        sample_key = self._sample_keys[idx]
+        session_idx, frame_id = sample_key
+        frames = self._session_frames[session_idx]
+        d0 = frames[frame_id]
 
         # 1. Temporal Speed Perturbation: Safe Dynamic Stride Sample
         stride = 1
@@ -668,8 +929,7 @@ class FlowMatchingDataloader(Dataset):
             max_s = AUG_STRIDE_RANGE[1]
 
             while max_s > 1:
-                test_path = self._get_future_json_path(json_path0, self.pred_horizon * max_s)
-                if os.path.exists(test_path):
+                if frame_id + self.pred_horizon * max_s in frames:
                     break
                 max_s -= 1
 
@@ -678,18 +938,18 @@ class FlowMatchingDataloader(Dataset):
 
         # 2. Sub-step Interpolation (Legacy Feature)
         alpha = 0.0
-        json_path1 = self._get_future_json_path(json_path0, 1)
-        exists_next = os.path.exists(json_path1)
-
-        if self.enable_augmentation and self.enable_aug_interpolation and exists_next:
+        next_frame_id = frame_id + 1
+        if self.enable_augmentation and self.enable_aug_interpolation and next_frame_id in frames:
             if np.random.rand() < AUG_INTERP_PROB:
                 alpha = np.random.rand()
 
-        d1 = read_json(json_path1) if alpha > 0 else d0
-        d_vis = d1 if alpha > 0.5 else d0  # Use visually closer frame for image
+        d1 = frames.get(next_frame_id) if alpha > 0 else d0
+        use_next_image = alpha > 0.5 and d1 is not None
+        d_vis = d1 if use_next_image else d0  # Use visually closer frame for image
+        vis_frame_id = next_frame_id if use_next_image else frame_id
 
         # 3. Load Visual Representation
-        x_rgb = self._load_image_tensor(d_vis, idx)
+        x_rgb = self._load_image_tensor(d_vis, idx, session_idx=session_idx, frame_id=vis_frame_id)
 
         # 4. Build Base Reference Frame & Tokens
         if alpha > 0 and d1 is not None:
@@ -711,7 +971,7 @@ class FlowMatchingDataloader(Dataset):
             anchor_uv = np.array([u_norm, v_norm], dtype=np.float32)
 
         # 5. Build Action Trajectories
-        y_dict = self._build_targets(json_path0, T_w2ref_base, idx, stride, d0)
+        y_dict = self._build_targets(json_path0, T_w2ref_base, idx, stride, d0, sample_key=sample_key)
 
         out = {
             "x_rgb": x_rgb,
@@ -728,12 +988,7 @@ class FlowMatchingDataloader(Dataset):
 
         # 6. Temporal Contrastive Target Extraction (t + K)
         if self.use_aux_temporal_contrastive:
-            future_idx_offset = self.pred_horizon * stride
-            future_path = self._get_future_json_path(json_path0, future_idx_offset)
-            d_fut = read_json(future_path)
-
-            if not d_fut:
-                d_fut = d0
+            d_fut = frames.get(frame_id + self.pred_horizon * stride) or d0
 
             x_ict_fut_np, _, ict_mask_fut_np = self._build_ict(d_fut, T_w2ref_base)
             out["x_ict_future"] = torch.from_numpy(x_ict_fut_np).float()

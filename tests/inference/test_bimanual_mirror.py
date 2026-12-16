@@ -302,6 +302,7 @@ def test_mirrored_decode_grasp_assist_and_done_in_action_reply(monkeypatch, tmp_
     adapter.trajectory_smoothing = {"enabled": True, "alpha_pos": 0.5, "alpha_rot": 0.5}
     adapter.grasp_assist = load_config(PARAMS).deployment["grasp_assist"] | {
         "enabled": True, "target_object_key": "bread", "position_gain": 1.0,
+        "min_approach_steps": 0,
     }
     single.scene.objects["bread"].T_in_cam[:3, 3] = [0.1, 0.02, 0.8]
     single.scene.hand_in_cam[:] = pose(0.01)
@@ -328,6 +329,8 @@ def test_mirrored_decode_grasp_assist_and_done_in_action_reply(monkeypatch, tmp_
     reply = decode_message(encode_message(worker._execute(request)))
     assert reply.body["done_prob"] == 0.6
     assert reply.body["done_prob_by_side"] == {"right": 0.8, "left": 0.6}
+    assert reply.body["grasp_assisted"] is True
+    assert reply.body["grasp_assisted_by_side"] == {"right": True, "left": True}
     actions = reply.body["canonical_actions"]
     assert actions.shape == (50, 20) and actions.dtype == np.float32
     signs = [-1, 1, 1, 1, -1, -1, 1, -1, 1, 1]
@@ -345,6 +348,8 @@ def test_mirrored_decode_grasp_assist_and_done_in_action_reply(monkeypatch, tmp_
     reply = worker._execute(request)
     assert reply.body["done_prob"] == 0.3
     assert reply.body["done_prob_by_side"] == {"right": 0.0, "left": 0.3}
+    assert reply.body["grasp_assisted"] is True
+    assert reply.body["grasp_assisted_by_side"] == {"right": False, "left": True}
     assert not reply.body["canonical_actions"][:, :10].any()
     assert adapter.policy.infer.call_count == 3
 
@@ -361,6 +366,7 @@ def test_mirrored_decode_grasp_assist_and_done_in_action_reply(monkeypatch, tmp_
     left_only = worker._execute(request).body
     np.testing.assert_array_equal(left_only["canonical_actions"], actions[:, 10:])
     assert left_only["done_prob"] == 0.3 and "done_prob_by_side" not in left_only
+    assert left_only["grasp_assisted"] is True and "grasp_assisted_by_side" not in left_only
     adapter.grasp_assist["arms"]["left"]["position_gain"] = 0.5
     override = adapter.predict_action_chunk(prepared).numpy()
     assert override[0, 2, 0] == pytest.approx(-0.08125)

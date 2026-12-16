@@ -150,6 +150,9 @@ def _validate_grasp_assist(settings, prompts, section):
         "trigger_distance_m": 0.15,
         "position_gain": 0.8,
         "max_correction_m": 0.08,
+        "min_approach_steps": 8,
+        "max_approach_step_m": 0.008,
+        "hold_steps": 6,
     }
     unknown = settings.keys() - defaults.keys()
     if unknown:
@@ -167,7 +170,12 @@ def _validate_grasp_assist(settings, prompts, section):
     threshold = settings["grasp_threshold"]
     if type(threshold) is not float or not 0 < threshold < 1:
         raise ValueError(f"{section}.grasp_threshold must be a float in (0, 1)")
-    for name in ("trigger_distance_m", "position_gain", "max_correction_m"):
+    for name in (
+        "trigger_distance_m",
+        "position_gain",
+        "max_correction_m",
+        "max_approach_step_m",
+    ):
         value = settings[name]
         if not _is_finite_number(value):
             raise ValueError(f"{section}.{name} must be a finite number")
@@ -178,7 +186,57 @@ def _validate_grasp_assist(settings, prompts, section):
         raise ValueError(f"{section}.position_gain must be in [0, 1]")
     if settings["max_correction_m"] < 0:
         raise ValueError(f"{section}.max_correction_m must be non-negative")
+    if settings["max_approach_step_m"] <= 0:
+        raise ValueError(f"{section}.max_approach_step_m must be positive")
+    for name in ("min_approach_steps", "hold_steps"):
+        value = settings[name]
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{section}.{name} must be a non-negative integer")
     return settings
+
+
+def _rtc_settings(settings: Any) -> dict[str, Any]:
+    section = "deployment.rtc"
+    if not isinstance(settings, dict):
+        raise ValueError(f"{section} must be a mapping")
+    defaults = {
+        "enabled": False,
+        "mode": "guided",
+        "prefix_attention_schedule": "linear",
+        "max_guidance_weight": 10.0,
+        "execution_horizon": 10,
+    }
+    unknown = settings.keys() - defaults.keys()
+    if unknown:
+        unknown_names = ", ".join(sorted(map(str, unknown)))
+        raise ValueError(f"{section} has unknown settings: {unknown_names}")
+    merged = defaults | settings
+    if type(merged["enabled"]) is not bool:
+        raise ValueError(f"{section}.enabled must be a boolean")
+    mode = merged["mode"]
+    if not isinstance(mode, str) or mode not in ("guided", "trained"):
+        raise ValueError(f"{section}.mode must be 'guided' or 'trained'")
+    schedule = merged["prefix_attention_schedule"]
+    if not isinstance(schedule, str) or schedule.strip().lower() not in (
+        "zeros",
+        "ones",
+        "linear",
+        "exp",
+    ):
+        raise ValueError(
+            f"{section}.prefix_attention_schedule must be zeros, ones, linear or exp"
+        )
+    merged["prefix_attention_schedule"] = schedule.strip().lower()
+    weight = merged["max_guidance_weight"]
+    if not _is_finite_number(weight) or weight <= 0:
+        raise ValueError(f"{section}.max_guidance_weight must be a positive number")
+    merged["max_guidance_weight"] = float(weight)
+    horizon = merged["execution_horizon"]
+    if type(horizon) is not int or not 1 <= horizon < 50:
+        raise ValueError(
+            f"{section}.execution_horizon must be an integer in [1, 50)"
+        )
+    return merged
 
 
 def _validate_pose_settings(
@@ -474,6 +532,7 @@ def load_config(
             raise ValueError(f"deployment.trajectory_smoothing.{name} must be in [0, 1)")
         smoothing[name] = float(alpha)
     deployment["trajectory_smoothing"] = smoothing
+    deployment["rtc"] = _rtc_settings(deployment.get("rtc", {}))
     deployment["grasp_assist"] = _grasp_assist_settings(
         deployment.get("grasp_assist", {}), prompts
     )
@@ -558,6 +617,11 @@ def validate_runtime_config(config: InferenceConfig) -> None:
         or config.deployment.get("action_fps") != 30
     ):
         raise ValueError("HumanEgo deployment requires chunk mode at 30 Hz")
+    if config.deployment.get("rtc", {}).get("enabled", False):
+        raise ValueError(
+            "deployment.rtc.enabled=true is reserved for Phase 2 guided RTC "
+            "and is not yet implemented for HumanEgo"
+        )
 
     for file in policy_files(config).values():
         if not file.is_file():

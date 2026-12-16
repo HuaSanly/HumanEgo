@@ -1,6 +1,7 @@
 """Native serving adapter; all neural inference remains in the original ICTPolicy."""
 
 import logging
+import math
 import time
 
 import numpy as np
@@ -15,7 +16,7 @@ from .data_types import PreparedObservation
 from .diagnostics import current_trace
 from .perception import mirror_pose
 from .policy import ICTPolicy
-from .runtime_logging import record_done_probability, request_tag
+from .runtime_logging import record_done_probability, record_grasp_assisted, request_tag
 
 logger = logging.getLogger(__name__)
 
@@ -95,9 +96,69 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
     max_correction = settings["max_correction_m"]
     if corr_norm > max_correction:
         correction *= max_correction / corr_norm
+    corr_applied_norm = float(np.linalg.norm(correction))
+
+    min_approach_steps = int(settings.get("min_approach_steps", 8))
+    max_approach_step_m = float(settings.get("max_approach_step_m", 0.008))
+    hold_steps = int(settings.get("hold_steps", 6))
+    required_ramp_steps = 0
+    if (
+        min_approach_steps > 0
+        and len(poses) > 1
+        and corr_applied_norm > max_approach_step_m
+    ):
+        steps_for_corr = int(math.ceil(corr_applied_norm / max_approach_step_m))
+        required_ramp_steps = min(len(poses) - 1, max(min_approach_steps, steps_for_corr))
 
     assisted = poses.copy()
-    if close_idx == 0:
+    assisted_grasp = grasp
+    effective_close_idx = close_idx
+    ramp_delayed = False
+    hold_end_idx = close_idx
+
+    if close_idx < required_ramp_steps:
+        ramp_delayed = True
+        effective_close_idx = required_ramp_steps
+        target_close_pos = close_pos + correction
+        start_pos = np.asarray(poses[0, :3, 3], dtype=np.float64)
+        progress = np.arange(effective_close_idx + 1, dtype=np.float64) / effective_close_idx
+        weights = _smoothstep(progress)
+        assisted[: effective_close_idx + 1, :3, 3] = (
+            (1.0 - weights[:, None]) * start_pos[None, :]
+            + weights[:, None] * target_close_pos[None, :]
+        )
+        rot_keyframes = Rotation.from_matrix(
+            np.stack((poses[0, :3, :3], close_pose[:3, :3]), axis=0)
+        )
+        assisted[: effective_close_idx + 1, :3, :3] = Slerp(
+            [0.0, 1.0], rot_keyframes
+        )(np.clip(weights, 0.0, 1.0)).as_matrix()
+        approach_arc_length_m = float(np.linalg.norm(target_close_pos - start_pos))
+
+        hold_end_idx = min(len(poses), effective_close_idx + max(1, hold_steps))
+        assisted[effective_close_idx:hold_end_idx, :3, 3] = target_close_pos
+        assisted[effective_close_idx:hold_end_idx, :3, :3] = close_pose[:3, :3]
+
+        if hold_end_idx < len(poses):
+            tail_len = len(poses) - hold_end_idx
+            src_indices = np.minimum(
+                len(poses) - 1,
+                close_idx + 1 + np.arange(tail_len, dtype=np.int64),
+            )
+            assisted[hold_end_idx:] = poses[src_indices]
+            assisted[hold_end_idx:, :3, 3] += correction
+
+        grasp_arr = np.asarray(grasp, dtype=np.float32)
+        grasp_1d = grasp_arr.reshape(-1)
+        close_val = float(grasp_1d[close_idx])
+        open_cap = float(min(0.35, max(0.0, settings["grasp_threshold"] - 0.15)))
+        new_grasp = np.empty_like(grasp_1d)
+        new_grasp[:effective_close_idx] = np.minimum(grasp_1d[:effective_close_idx], open_cap)
+        new_grasp[effective_close_idx:hold_end_idx] = close_val
+        if hold_end_idx < len(poses):
+            new_grasp[hold_end_idx:] = grasp_1d[src_indices]
+        assisted_grasp = new_grasp.reshape(grasp_arr.shape)
+    elif close_idx == 0:
         assisted[:, :3, 3] += correction
         approach_arc_length_m = 0.0
     else:
@@ -114,9 +175,12 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
         assisted[: close_idx + 1, :3, 3] += weights[:, None] * correction
         assisted[close_idx + 1 :, :3, 3] += correction
 
-    return assisted, grasp, {
+    return assisted, assisted_grasp, {
         "target_object_key": target_key,
         "close_idx": close_idx,
+        "effective_close_idx": effective_close_idx,
+        "ramp_delayed": ramp_delayed,
+        "hold_end_idx": hold_end_idx,
         "approach_arc_length_m": approach_arc_length_m,
         "dist_m": dist_m,
         "correction_cam_m": correction.tolist(),
@@ -212,6 +276,7 @@ class HumanEgoPolicy(PreTrainedPolicy):
         self.trajectory_smoothing = serving_config.deployment.get(
             "trajectory_smoothing", {}
         )
+        self.rtc = serving_config.deployment.get("rtc", {"enabled": False})
         self.eval()
 
     def _apply(self, fn, recurse=True):
@@ -232,6 +297,12 @@ class HumanEgoPolicy(PreTrainedPolicy):
 
     @torch.inference_mode()
     def predict_action_chunk(self, batch, **kwargs):
+        rtc_context = kwargs.get("rtc_context")
+        rtc_cfg = getattr(self, "rtc", None) or {}
+        if rtc_context is not None or rtc_cfg.get("enabled", False):
+            raise NotImplementedError(
+                "Phase 2 guided RTC inference is reserved and not yet implemented in HumanEgoPolicy"
+            )
         start = time.perf_counter()
         sides = ARM_SIDES[self.arm_mode]
         if isinstance(batch, PreparedObservation):
@@ -262,20 +333,26 @@ class HumanEgoPolicy(PreTrainedPolicy):
         )
         chunks = []
         done_by_side = {}
+        assisted_by_side = {}
         for side in sides:
             if side in prepared.active_sides:
-                actions, done = self._predict_side(prepared, side)
+                actions, done, assisted = self._predict_side(prepared, side)
             else:
-                actions, done = np.zeros((50, 10), np.float32), 0.0
+                actions, done, assisted = np.zeros((50, 10), np.float32), 0.0, False
             chunks.append(actions)
             done_by_side[side] = done
+            assisted_by_side[side] = assisted
         done = min((done_by_side[side] for side in prepared.active_sides), default=0.0)
+        any_assisted = any(assisted_by_side[side] for side in prepared.active_sides)
         record_done_probability(done, done_by_side if self.arm_mode == "bimanual" else None)
+        record_grasp_assisted(
+            any_assisted, assisted_by_side if self.arm_mode == "bimanual" else None
+        )
         actions = np.concatenate(chunks, axis=-1)
         grasp = actions[:, 9::10]
         logger.info(
             "policy_completed %s done=%s inference_s=%.4f grasp_range=[%.5f,%.5f] "
-            "first_action=%s last_action=%s done_by_side=%s",
+            "first_action=%s last_action=%s done_by_side=%s grasp_assisted=%s",
             request_tag(),
             done,
             time.perf_counter() - start,
@@ -284,6 +361,7 @@ class HumanEgoPolicy(PreTrainedPolicy):
             actions[0].astype(np.float64).round(5).tolist(),
             actions[-1].astype(np.float64).round(5).tolist(),
             done_by_side,
+            assisted_by_side,
         )
         return torch.as_tensor(actions, device=self.policy.device).unsqueeze(0)
 
@@ -373,11 +451,14 @@ class HumanEgoPolicy(PreTrainedPolicy):
         if assist is not None:
             logger.info(
                 "grasp_assist_applied %s side=%s target=%s close_step=%d "
+                "effective_close_step=%d ramp_delayed=%s "
                 "approach_arc_length_m=%.4f dist_m=%.4f correction_cam_m=%s",
                 request_tag(),
                 side,
                 assist["target_object_key"],
                 assist["close_idx"],
+                assist["effective_close_idx"],
+                assist["ramp_delayed"],
                 assist["approach_arc_length_m"],
                 assist["dist_m"],
                 assist["correction_cam_m"],
@@ -390,7 +471,7 @@ class HumanEgoPolicy(PreTrainedPolicy):
         actions = _pack_actions(poses, grasp)
         if not np.isfinite(actions).all():
             raise ValueError("ICTPolicy produced a non-finite post-processed action chunk")
-        return actions, float(done)
+        return actions, float(done), assist is not None
 
     def select_action(self, batch, **kwargs):
         raise NotImplementedError(

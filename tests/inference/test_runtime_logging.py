@@ -16,6 +16,7 @@ from lerobot_policy_humanego.runtime_logging import (
     LoggedSessionWorker,
     LoggedZenohTransport,
     record_done_probability,
+    record_grasp_assisted,
     request_tag,
 )
 
@@ -74,15 +75,30 @@ def test_done_probability_travels_with_the_action_and_is_request_scoped():
     def execute(self, request):
         if "done_prob" in request.body:
             record_done_probability(request.body["done_prob"])
+        if "grasp_assisted" in request.body:
+            record_grasp_assisted(
+                request.body["grasp_assisted"], request.body.get("grasp_assisted_by_side")
+            )
         return request.reply(MessageType.ACTION, {"canonical_actions": actions})
 
     with patch.object(SessionWorker, "_execute", execute):
-        reply = worker._execute(message(body={"done_prob": 0.995}))
+        reply = worker._execute(
+            message(
+                body={
+                    "done_prob": 0.995,
+                    "grasp_assisted": True,
+                    "grasp_assisted_by_side": {"right": True, "left": False},
+                }
+            )
+        )
         next_reply = worker._execute(message())
     decoded = decode_message(encode_message(reply))
     assert decoded.body["done_prob"] == 0.995
+    assert decoded.body["grasp_assisted"] is True
+    assert decoded.body["grasp_assisted_by_side"] == {"right": True, "left": False}
     np.testing.assert_array_equal(decoded.body["canonical_actions"], actions)
     assert "done_prob" not in next_reply.body
+    assert "grasp_assisted" not in next_reply.body
 
 
 @pytest.mark.parametrize("failed", [False, True])

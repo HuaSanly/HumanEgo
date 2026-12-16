@@ -12,6 +12,7 @@ import time
 from uuid import uuid4
 
 import numpy as np
+from lerobot.configs import RTCAttentionSchedule
 from lerobot.inference import ExecutionMode, FeatureSpec, ObservationSnapshot, PolicyRunner
 from lerobot.policies import RTCConfig
 from lerobot.remote_inference import (
@@ -89,6 +90,16 @@ def server_config(config: InferenceConfig) -> ServerConfig:
                 semantics="right, left; 0=inactive 1=active",
             )
         )
+    rtc_settings = settings.get("rtc", {})
+    rtc_cfg = RTCConfig(
+        enabled=bool(rtc_settings.get("enabled", False)),
+        mode=str(rtc_settings.get("mode", "guided")),
+        prefix_attention_schedule=RTCAttentionSchedule[
+            str(rtc_settings.get("prefix_attention_schedule", "linear")).upper()
+        ],
+        max_guidance_weight=float(rtc_settings.get("max_guidance_weight", 10.0)),
+        execution_horizon=int(rtc_settings.get("execution_horizon", 10)),
+    )
     return ServerConfig(
         deployment=settings["name"],
         model=ModelConfig(
@@ -97,7 +108,7 @@ def server_config(config: InferenceConfig) -> ServerConfig:
         execution=ExecutionConfig(
             supported_modes=[settings["mode"]],
             action_fps=settings["action_fps"],
-            rtc=RTCConfig(enabled=False),
+            rtc=rtc_cfg,
             action_deadline_s=settings.get("action_deadline_s", 30.0),
             idle_timeout_s=settings.get("idle_timeout_s", 60.0),
             warmup_calls=settings.get("warmup_calls", 2),
@@ -144,6 +155,9 @@ def _artifact_identity(config, cfg, hashes, noise_hash, ode_options) -> str:
     smoothing = config.deployment.get("trajectory_smoothing", {})
     if smoothing.get("enabled", False):
         fingerprint["trajectory_smoothing"] = smoothing
+    rtc = config.deployment.get("rtc", {})
+    if rtc.get("enabled", False):
+        fingerprint["rtc"] = rtc
     grasp_assist = config.deployment.get("grasp_assist", {})
     if any(
         grasp_assist_for_side(grasp_assist, side).get("enabled", False)

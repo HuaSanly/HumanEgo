@@ -358,6 +358,8 @@ class ICTPolicy:
         x_ict: torch.Tensor,
         ict_mask: torch.Tensor,
         anchor_uv: Optional[torch.Tensor] = None,   # required iff use_region_attn
+        *,
+        rtc_context: Optional[Dict[str, object]] = None,
     ) -> Tuple[Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]], float]:
         """Solve the flow ODE and unpack the future hand trajectory.
 
@@ -365,6 +367,10 @@ class ICTPolicy:
             traj: {side: (pos(K,3), o6d(K,6), grasp(K,))} in the REFERENCE frame.
             done_prob: scalar in [0,1] — policy's "task finished" estimate.
         """
+        if rtc_context is not None:
+            raise NotImplementedError(
+                "Phase 2 guided RTC inference is reserved and not yet implemented in ICTPolicy.infer"
+            )
         if self.ode_cache:
             inputs = dict(x_rgb=x_rgb, x_ict=x_ict, ict_mask=ict_mask,
                           anchor_uv=anchor_uv, noise=self.noise)

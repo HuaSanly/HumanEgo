@@ -14,6 +14,7 @@ from .diagnostics import RequestTrace, record_request, trace_path
 logger = logging.getLogger(__name__)
 _request = ContextVar("humanego_request", default="request=local")
 _done_probability = ContextVar("humanego_done_probability", default=None)
+_grasp_assisted = ContextVar("humanego_grasp_assisted", default=None)
 
 
 def request_tag() -> str:
@@ -22,6 +23,10 @@ def request_tag() -> str:
 
 def record_done_probability(value: float, by_side: dict[str, float] | None = None) -> None:
     _done_probability.set((value, by_side))
+
+
+def record_grasp_assisted(assisted: bool, by_side: dict[str, bool] | None = None) -> None:
+    _grasp_assisted.set((bool(assisted), by_side))
 
 
 def message_tag(message) -> str:
@@ -60,6 +65,7 @@ class LoggedSessionWorker(SessionWorker):
             return super()._execute(message)
         token = _request.set(message_tag(message))
         done_token = _done_probability.set(None)
+        assist_token = _grasp_assisted.set(None)
         started = time.perf_counter()
         logger.info("inference_started %s", request_tag())
         try:
@@ -71,6 +77,12 @@ class LoggedSessionWorker(SessionWorker):
                     response.body["done_prob"] = done
                     if by_side is not None:
                         response.body["done_prob_by_side"] = by_side
+                grasp_assisted = _grasp_assisted.get()
+                if response.message_type is MessageType.ACTION and grasp_assisted is not None:
+                    assisted, assisted_by_side = grasp_assisted
+                    response.body["grasp_assisted"] = assisted
+                    if assisted_by_side is not None:
+                        response.body["grasp_assisted_by_side"] = assisted_by_side
                 if trace:
                     if response.message_type is MessageType.ACTION:
                         trace.array(
@@ -100,6 +112,7 @@ class LoggedSessionWorker(SessionWorker):
             )
             raise
         finally:
+            _grasp_assisted.reset(assist_token)
             _done_probability.reset(done_token)
             _request.reset(token)
 

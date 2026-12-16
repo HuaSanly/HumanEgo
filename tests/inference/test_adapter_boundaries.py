@@ -247,6 +247,9 @@ def test_grasp_assist_config_defaults_and_normalization(grasp_assist_params):
         "trigger_distance_m": 0.15,
         "position_gain": 0.8,
         "max_correction_m": 0.08,
+        "min_approach_steps": 8,
+        "max_approach_step_m": 0.008,
+        "hold_steps": 6,
         "arms": {"right": {}, "left": {}},
     }
     assert params["deployment"].pop("grasp_assist") == expected_defaults
@@ -260,13 +263,16 @@ def test_grasp_assist_config_defaults_and_normalization(grasp_assist_params):
         "trigger_distance_m": 1,
         "position_gain": 1,
         "max_correction_m": 0,
+        "min_approach_steps": 0,
+        "max_approach_step_m": 0.01,
+        "hold_steps": 4,
     }
     params["deployment"]["grasp_assist"] = configured
     path.write_text(yaml.safe_dump(params), encoding="utf-8")
     settings = load_config(path).deployment["grasp_assist"]
     assert settings == (expected_defaults | configured)
     assert settings["estimate_volume_center"] is False
-    for key in ("trigger_distance_m", "position_gain", "max_correction_m"):
+    for key in ("trigger_distance_m", "position_gain", "max_correction_m", "max_approach_step_m"):
         assert type(settings[key]) is float
 
 
@@ -316,6 +322,11 @@ def test_grasp_assist_arm_overrides_are_validated_and_resolved(grasp_assist_para
         ({"position_gain": False}, "position_gain"),
         ({"max_correction_m": -0.01}, "max_correction_m"),
         ({"max_correction_m": float("nan")}, "max_correction_m"),
+        ({"min_approach_steps": -1}, "min_approach_steps"),
+        ({"min_approach_steps": True}, "min_approach_steps"),
+        ({"max_approach_step_m": 0}, "max_approach_step_m"),
+        ({"hold_steps": -1}, "hold_steps"),
+        ({"hold_steps": False}, "hold_steps"),
     ],
 )
 def test_invalid_grasp_assist_config(grasp_assist_params, settings, message):
@@ -326,6 +337,51 @@ def test_invalid_grasp_assist_config(grasp_assist_params, settings, message):
         load_config(path)
 
 
+def test_rtc_config_defaults_validation_and_phase2_guard(grasp_assist_params):
+    from lerobot_policy_humanego.config import validate_runtime_config
+    from lerobot_policy_humanego.server import server_config
+
+    path, params = grasp_assist_params
+    expected_rtc = {
+        "enabled": False,
+        "mode": "guided",
+        "prefix_attention_schedule": "linear",
+        "max_guidance_weight": 10.0,
+        "execution_horizon": 10,
+    }
+    assert params["deployment"].pop("rtc") == expected_rtc
+    path.write_text(yaml.safe_dump(params), encoding="utf-8")
+    loaded = load_config(path)
+    assert loaded.deployment["rtc"] == expected_rtc
+    cfg = server_config(loaded)
+    assert cfg.execution.rtc.enabled is False
+    assert cfg.execution.rtc.execution_horizon == 10
+
+    params["deployment"]["rtc"] = {"enabled": True, "mode": "guided", "execution_horizon": 12}
+    path.write_text(yaml.safe_dump(params), encoding="utf-8")
+    enabled = load_config(path)
+    assert enabled.deployment["rtc"]["enabled"] is True
+    assert enabled.deployment["rtc"]["execution_horizon"] == 12
+    enabled.policy["num_inference_steps"] = 20
+    with pytest.raises(ValueError, match="Phase 2 guided RTC"):
+        validate_runtime_config(enabled)
+
+    for bad, msg in (
+        (None, "mapping"),
+        ({"extra": 1}, "unknown settings"),
+        ({"enabled": 1}, "boolean"),
+        ({"mode": "invalid"}, "mode"),
+        ({"prefix_attention_schedule": "cosine"}, "prefix_attention_schedule"),
+        ({"max_guidance_weight": 0}, "max_guidance_weight"),
+        ({"execution_horizon": 0}, "execution_horizon"),
+        ({"execution_horizon": 50}, "execution_horizon"),
+    ):
+        params["deployment"]["rtc"] = bad
+        path.write_text(yaml.safe_dump(params), encoding="utf-8")
+        with pytest.raises(ValueError, match=rf"deployment\.rtc.*{msg}"):
+            load_config(path)
+
+
 @pytest.mark.parametrize("in_task", [False, True])
 @pytest.mark.parametrize("side", [None, "right", "left"])
 @pytest.mark.parametrize(
@@ -333,10 +389,8 @@ def test_invalid_grasp_assist_config(grasp_assist_params, settings, message):
     [
         ("target_offset_cam_m", [0.0, 0.0, 0.0]),
         ("approach_ramp_steps", 12),
-        ("max_approach_step_m", 0.003),
         ("ramp_from_chunk_start", True),
         ("delay_close_for_ramp", True),
-        ("hold_steps", 6),
         ("release_ramp_steps", 12),
     ],
 )
@@ -366,6 +420,7 @@ def test_grasp_assist_ramps_by_arc_length_and_keeps_correction_after_close(grasp
     settings = grasp_assist_settings | {
         "target_object_key": "bread",
         "max_correction_m": 0.04,
+        "min_approach_steps": 0,
     }
     poses = np.tile(np.eye(4), (6, 1, 1))
     poses[:, :3, :3] = Rotation.from_euler(
@@ -419,6 +474,7 @@ def test_grasp_assist_target_and_alignment(
     settings = grasp_assist_settings | {
         "target_object_key": target_key,
         "position_gain": 1.0,
+        "min_approach_steps": 0,
     }
     poses = np.tile(np.eye(4), (3, 1, 1))
     poses[0, :2, :2] = [[0, -1], [1, 0]]
@@ -557,7 +613,11 @@ def test_grasp_assist_near_stationary_approach_uses_step_progress(grasp_assist_s
     _, prepared, _ = adapter_input()
     scene = prepared.scene
     scene.objects["bread"].T_in_cam[:3, 3] = [5 * motion, 0.0, 0.06]
-    settings = grasp_assist_settings | {"target_object_key": "bread", "position_gain": 1.0}
+    settings = grasp_assist_settings | {
+        "target_object_key": "bread",
+        "position_gain": 1.0,
+        "min_approach_steps": 0,
+    }
     poses = np.tile(np.eye(4), (4, 1, 1))
     poses[:, 0, 3] = [0.0, motion, 5 * motion, 0.01]
     grasp = np.array([0.1, 0.2, 0.9, 0.1])
@@ -583,6 +643,7 @@ def test_adapter_traces_grasp_assist_after_smoothing(grasp_assist_settings, monk
     adapter.grasp_assist = grasp_assist_settings | {
         "target_object_key": "bread",
         "position_gain": 1.0,
+        "min_approach_steps": 0,
     }
     adapter.trajectory_smoothing = {"enabled": True, "alpha_pos": 0.5, "alpha_rot": 0.0}
     adapter.policy.prepare_image.return_value = torch.zeros((1, 3, 1, 1))
@@ -596,7 +657,9 @@ def test_adapter_traces_grasp_assist_after_smoothing(grasp_assist_settings, monk
     trace.array.side_effect = capture_output
     monkeypatch.setattr(modeling_humanego, "current_trace", lambda: trace)
     record_done = Mock()
+    record_assisted = Mock()
     monkeypatch.setattr(modeling_humanego, "record_done_probability", record_done)
+    monkeypatch.setattr(modeling_humanego, "record_grasp_assisted", record_assisted)
     caplog.set_level("INFO", logger=modeling_humanego.logger.name)
 
     actions = adapter.predict_action_chunk(prepared).numpy()[0]
@@ -613,10 +676,57 @@ def test_adapter_traces_grasp_assist_after_smoothing(grasp_assist_settings, monk
     assert name == "output/grasp_assist.json"
     assert meta["target_object_key"] == "bread"
     assert meta["close_idx"] == 1
+    assert meta["effective_close_idx"] == 1
+    assert meta["ramp_delayed"] is False
     assert meta["dist_m"] == pytest.approx(0.07, abs=1e-6)
     assert meta["approach_arc_length_m"] == pytest.approx(0.01, abs=1e-6)
     np.testing.assert_allclose(assisted[:3, 0], [0.02, 0.10, 0.105], atol=1e-6)
     np.testing.assert_allclose(assisted[1:, 0] - smoothed[1:, 0], 0.07, atol=1e-6)
     np.testing.assert_array_equal(assisted[:, 3:], smoothed[:, 3:])
-    assert "close_step=1 approach_arc_length_m=0.0100 dist_m=0.0700" in caplog.text
+    assert "close_step=1 effective_close_step=1 ramp_delayed=False approach_arc_length_m=0.0100 dist_m=0.0700" in caplog.text
     record_done.assert_called_once_with(0.2, None)
+    record_assisted.assert_called_once_with(True, None)
+
+
+def test_grasp_assist_delays_early_close_with_smooth_ramp_and_hold(grasp_assist_settings):
+    _, prepared, _ = adapter_input()
+    scene = prepared.scene
+    scene.objects["bread"].T_in_cam[:3, 3] = [0.0, 0.0, 0.048]
+    settings = grasp_assist_settings | {
+        "target_object_key": "bread",
+        "position_gain": 1.0,
+        "min_approach_steps": 8,
+        "max_approach_step_m": 0.008,
+        "hold_steps": 6,
+    }
+    poses = np.tile(np.eye(4), (50, 1, 1))
+    # Simulate a policy that closes on step 1 and lifts immediately after.
+    poses[2:, 2, 3] = -0.05
+    grasp = np.full((50, 1), 0.9, dtype=np.float32)
+    grasp[0, 0] = 0.2
+
+    assisted, assisted_grasp, meta = _assist_grasp_poses(
+        poses, grasp, scene, np.eye(4), settings
+    )
+
+    assert meta["close_idx"] == 1
+    assert meta["ramp_delayed"] is True
+    assert meta["effective_close_idx"] == 8
+    assert meta["hold_end_idx"] == 14
+    # Smooth approach from z=0 to z=0.048 over steps 0..8 without sudden jumps.
+    assert assisted[0, 2, 3] == pytest.approx(0.0)
+    assert assisted[8, 2, 3] == pytest.approx(0.048)
+    step_deltas = np.linalg.norm(np.diff(assisted[:9, :3, 3], axis=0), axis=1)
+    assert float(step_deltas.max()) < 0.012
+    # Pose held at target across [8, 14) while gripper closes.
+    np.testing.assert_allclose(assisted[8:14, 2, 3], 0.048)
+    assert float(assisted_grasp[:8].max()) <= 0.35
+    np.testing.assert_allclose(assisted_grasp[8:14, 0], 0.9)
+    # Post-hold trajectory continues from shifted lift.
+    np.testing.assert_allclose(assisted[14, 2, 3], -0.05 + 0.048)
+
+
+def test_rtc_hook_rejects_unimplemented_phase2_calls():
+    adapter, prepared, _ = adapter_input()
+    with pytest.raises(NotImplementedError, match="Phase 2 guided RTC"):
+        adapter.predict_action_chunk(prepared, rtc_context={"inference_delay": 4})

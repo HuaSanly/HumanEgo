@@ -33,10 +33,10 @@ perception:
     use_volumetric_center: false
     dense_cloud_max_points: 4000
   stereo:
-    depth_range_m:
-    - 0.15
-    - 2.5
-    lr_threshold_px: 1.0
+    config_path: ../preprocess_stereo/base/StereoDepth.yaml
+    # Optional deployment paths, otherwise use FOUNDATION_STEREO_REPO / FOUNDATION_STEREO_CKPT.
+    repo_path: null
+    ckpt_path: null
   # false skips arm DINO/SAM2/LaMa and startup LaMa loading.
   # Object localization and 2D gripper/object rendering remain available.
   erase_arms: true

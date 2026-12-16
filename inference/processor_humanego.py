@@ -261,6 +261,7 @@ class HumanEgoPerceptionStep(ProcessorStep):
             logger.debug("warmup_probe: startup only, no client observation")
             # Startup-only probe creates no reference, objects or actionable scene.
             zeros = np.zeros((480, 640, 3), np.uint8)
+            processor.perception.stereo.estimate(StereoFrame(zeros, zeros))
             erase_arms = processor.config.perception.get("erase_arms", True)
             processor.perception.segmentation.segment(
                 zeros,

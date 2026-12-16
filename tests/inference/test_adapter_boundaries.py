@@ -230,6 +230,8 @@ def grasp_assist_params(tmp_path):
     source_task = PARAMS.parent / params["tasks_dir"] / f"{params['task']}.yaml"
     (tmp_path / source_task.name).write_bytes(source_task.read_bytes())
     params["tasks_dir"] = "."
+    stereo = params["perception"]["stereo"]
+    stereo["config_path"] = str((PARAMS.parent / stereo["config_path"]).resolve())
     for name in ("intrinsics_path", "extrinsics_path"):
         params["camera"][name] = str(PARAMS.parent / params["camera"][name])
     return tmp_path / "params.yaml", params
@@ -367,7 +369,7 @@ def test_grasp_assist_ramps_by_arc_length_and_keeps_correction_after_close(grasp
     }
     poses = np.tile(np.eye(4), (6, 1, 1))
     poses[:, :3, :3] = Rotation.from_euler(
-        "z", [0, 10, 20, 30, 45, 60], degrees=True
+        "z", [[0], [10], [20], [30], [45], [60]], degrees=True
     ).as_matrix()
     poses[:, :3, 3] = [
         [0.0, 0.0, 0.0],

@@ -578,7 +578,9 @@ class Perception:
         if trace:
             for key, mask in masks.items():
                 trace.image(f"masks/{key}.png", mask.astype(np.uint8) * 255)
+        depth_start = time.perf_counter()
         depth = self.stereo.estimate(observation.frame) if object_keys else None
+        depth_s = time.perf_counter() - depth_start if depth is not None else 0.0
         self.masks = masks
         self._last_depth = depth
         self._last_left_rgb = observation.frame.left_rgb
@@ -590,6 +592,15 @@ class Perception:
         }
         if trace:
             if depth is not None:
+                settings = self.config.perception["stereo"]
+                backend = settings["backend"]
+                trace.json("stereo/depth_stats.json", {
+                    "backend": backend,
+                    "settings": settings[backend],
+                    "elapsed_s": depth_s,
+                    "valid_ratio": float(depth.valid_mask.mean()),
+                    "depth_range_m": [settings["min_depth_m"], settings["max_depth_m"]],
+                })
                 trace.arrays(
                     "stereo/depth.npz",
                     disparity_px=depth.disparity_px,
@@ -609,6 +620,7 @@ class Perception:
         self.diagnostics = {
             "arm_erasure_enabled": erase_arms,
             "localized_objects": list(object_keys),
+            "stereo_s": depth_s,
             "valid_points": {k: len(v) for k, v in points.items()},
             "mask_pixels": {k: int(v.sum()) for k, v in masks.items()},
             "geometry_segmentation_s": time.perf_counter() - start,

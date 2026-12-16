@@ -187,7 +187,11 @@ def test_segmentation_without_prompts_or_boxes_skips_dino_and_sam():
 
 
 def test_metric_stereo_and_reverse_consistency():
-    estimator = StereoDepthEstimator(config())
+    cfg = config()
+    cfg.perception["stereo"].update(
+        backend="sgbm", sgbm={"num_disparities": 128, "infer_scale": 1.0}
+    )
+    estimator = StereoDepthEstimator(cfg)
     rng = np.random.default_rng(91)
     left = rng.integers(0, 256, (480, 640, 3), dtype=np.uint8)
     right = np.zeros_like(left)
@@ -206,6 +210,37 @@ def test_metric_stereo_and_reverse_consistency():
     pts = estimator.points_from_mask(result, mask)
     assert len(pts) >= 8
     assert np.max(np.abs(pts[:, 2] - 400 * 0.064 / 24)) < 0.01
+
+
+def test_stereo_uses_training_depth_on_rectified_grid_and_reuses_matcher(monkeypatch):
+    from unittest.mock import Mock
+    from preprocess_stereo.StereoDepth import estimate_stereo_depth_mm, decode_depth_mm
+
+    cfg = config()
+    settings = cfg.perception["stereo"]
+    assert settings["backend"] == "foundation_stereo"
+    assert not settings["fallback_to_sgbm"]
+    assert settings["foundation_stereo"]["valid_iters"] == 16
+    assert settings["foundation_stereo"]["infer_scale"] == 0.5
+    matcher = Mock()
+    # A 0.13 m point distinguishes the shared 0.12 m limit from the old 0.15 m one.
+    disp = np.array([[25.6 / 0.13, 25.6 / 0.5326, 9, np.nan, 0, 24]], np.float32)
+    mask = np.array([[True, True, True, True, True, False]])
+    matcher.predict_disparity.return_value = disp, mask
+    factory = Mock(return_value=matcher)
+    monkeypatch.setattr("lerobot_policy_humanego.stereo.create_stereo_matcher", factory)
+    frame = StereoFrame(np.zeros((1, 6, 3), np.uint8), np.ones((1, 6, 3), np.uint8))
+    _, mm = estimate_stereo_depth_mm(matcher, frame.left_rgb, frame.right_rgb, 25.6, settings)
+    np.testing.assert_array_equal(mm, [[130, 533, 0, 0, 0, 0]])
+    estimator = StereoDepthEstimator(cfg)
+    for _ in range(2):
+        result = estimator.estimate(frame)
+        np.testing.assert_array_equal(result.valid_mask, mm != 0)
+        np.testing.assert_array_equal(np.nan_to_num(result.depth_m), decode_depth_mm(mm))
+        assert np.isnan(result.depth_m[~result.valid_mask]).all()
+        assert matcher.predict_disparity.call_args.args[0] is frame.left_rgb
+        assert matcher.predict_disparity.call_args.args[1] is frame.right_rgb
+    factory.assert_called_once_with(settings)
 
 
 def tilted_cube_depth(estimator, support_height):
@@ -250,7 +285,8 @@ def test_volume_center_uses_half_top_with_support_clearance(support_height):
     assert height >= 0.008 - 1e-6
     assert height < surface_center @ normal + intercept
     horizontal_offset = center - surface_center + info["down_shift_m"] * normal
-    assert np.linalg.norm(horizontal_offset) == pytest.approx(0.20 * support_height)
+    # Synthetic depth is float32, including the subtraction of the support height.
+    assert np.linalg.norm(horizontal_offset) == pytest.approx(0.20 * support_height, abs=1e-8)
     assert horizontal_offset @ normal == pytest.approx(0.0, abs=1e-8)
 
 
@@ -608,7 +644,7 @@ def test_disabled_arm_erasure_keeps_event_localization_and_rendering():
 
 
 @pytest.mark.parametrize("arm_mode", ["single_right", "single_left", "bimanual"])
-def test_startup_probe_without_arm_erasure_only_warms_object_segmentation(arm_mode):
+def test_startup_probe_without_arm_erasure_warms_depth_and_object_segmentation(arm_mode):
     from types import SimpleNamespace
     from unittest.mock import Mock
     import torch
@@ -622,7 +658,7 @@ def test_startup_probe_without_arm_erasure_only_warms_object_segmentation(arm_mo
     segmentation = Mock()
     step = HumanEgoPerceptionStep(cfg)
     step.processor = SimpleNamespace(
-        config=cfg, perception=SimpleNamespace(segmentation=segmentation)
+        config=cfg, perception=SimpleNamespace(segmentation=segmentation, stereo=Mock())
     )
     state_size = 20 if arm_mode == "bimanual" else 10
     batch = {"observation.state": torch.zeros((1, state_size))}
@@ -634,6 +670,7 @@ def test_startup_probe_without_arm_erasure_only_warms_object_segmentation(arm_mo
     }
 
     result = step(transition)
+    step.processor.perception.stereo.estimate.assert_called_once()
     assert result["observation"] == {"observation.humanego.startup_probe": True}
     segmentation.segment.assert_called_once()
     rgb, prompts, erase_prompt = segmentation.segment.call_args.args
@@ -892,6 +929,7 @@ def test_inference_pose_method_config_validation_and_task_override(tmp_path):
     params["perception"]["pose_estimation"]["inplane_heading_mode"] = "pca"
     params["camera"]["intrinsics_path"] = str((ROOT / "cfg/inference/intrinsics.yaml").resolve())
     params["camera"]["extrinsics_path"] = str((ROOT / "cfg/inference/extrinsics.yaml").resolve())
+    params["perception"]["stereo"]["config_path"] = cfg.perception["stereo"]["config_path"]
     params["tasks_dir"] = str((ROOT / "cfg/inference/tasks").resolve())
     custom = tmp_path / "params.yaml"
     custom.write_text(yaml.safe_dump(params), encoding="utf-8")

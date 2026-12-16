@@ -1,20 +1,19 @@
 """Rectified metric stereo; measurements always use the original RGB pair."""
 
-from dataclasses import dataclass
 from typing import Any
 
 import cv2
 import numpy as np
 
+from preprocess_stereo.StereoDepth import (
+    StereoDepthResult,
+    create_stereo_matcher,
+    decode_depth_mm,
+    estimate_stereo_depth_mm,
+)
+
 from .config import InferenceConfig
 from .data_types import StereoFrame
-
-
-@dataclass(frozen=True)
-class StereoDepthResult:
-    disparity_px: np.ndarray
-    depth_m: np.ndarray
-    valid_mask: np.ndarray
 
 
 class StereoDepthEstimator:
@@ -30,47 +29,24 @@ class StereoDepthEstimator:
             )
         if not np.allclose(self.K, right_K, atol=1e-5):
             raise ValueError(
-                "SGBM contract requires matching rectified left/right intrinsics"
+                "Stereo depth requires matching rectified left/right intrinsics"
             )
         right_projection = right_K @ np.linalg.inv(transform)[:3]
         self.focal_baseline = -right_projection[0, 3]
-        opts = config.perception.get("stereo", {})
-        self.min_depth, self.max_depth = opts.get("depth_range_m", [0.15, 2.5])
-        self.lr_threshold = float(opts.get("lr_threshold_px", 1.0))
-        self.left = self._matcher(0)
-        self.right = self._matcher(-128)
-
-    @staticmethod
-    def _matcher(min_disparity):
-        return cv2.StereoSGBM_create(
-            minDisparity=min_disparity,
-            numDisparities=128,
-            blockSize=5,
-            P1=8 * 25,
-            P2=32 * 25,
-            disp12MaxDiff=1,
-            uniquenessRatio=10,
-            speckleWindowSize=100,
-            speckleRange=2,
-            preFilterCap=31,
-            mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY,
-        )
+        self.settings = config.perception["stereo"]
+        self.matcher = None
 
     def estimate(self, frame: StereoFrame) -> StereoDepthResult:
-        left = cv2.cvtColor(frame.left_rgb, cv2.COLOR_RGB2GRAY)
-        right = cv2.cvtColor(frame.right_rgb, cv2.COLOR_RGB2GRAY)
-        disparity = self.left.compute(left, right).astype(np.float32) / 16
-        reverse = self.right.compute(right, left).astype(np.float32) / 16
-        yy, xx = np.indices(disparity.shape)
-        xr = np.rint(xx - disparity).astype(int)
-        in_bounds = (xr >= 0) & (xr < left.shape[1])
-        reverse_sample = reverse[yy, np.clip(xr, 0, left.shape[1] - 1)]
-        valid = in_bounds & (disparity > 0) & (reverse_sample > -129)
-        valid &= np.abs(disparity + reverse_sample) <= self.lr_threshold
-        depth = self.focal_baseline / np.maximum(disparity, 1e-6)
-        valid &= (depth >= self.min_depth) & (depth <= self.max_depth)
+        # The startup probe initializes the model once. Session resets keep it resident.
+        if self.matcher is None:
+            self.matcher = create_stereo_matcher(self.settings)
+        disparity, encoded = estimate_stereo_depth_mm(
+            self.matcher, frame.left_rgb, frame.right_rgb, self.focal_baseline, self.settings
+        )
+        valid = encoded != 0
+        depth = decode_depth_mm(encoded)
         depth[~valid] = np.nan
-        return StereoDepthResult(disparity, depth.astype(np.float32), valid)
+        return StereoDepthResult(disparity, depth, valid)
 
     def points_from_mask(
         self, depth: StereoDepthResult, mask: np.ndarray

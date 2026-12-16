@@ -18,7 +18,7 @@ conda activate humanego-inference
 bash setup.sh inference
 ```
 
-安装脚本向当前激活的 Conda 环境安装依赖；请勿在训练或仿真环境中运行。SAM2 神经网络使用 CUDA；安装时关闭可选 CUDA 后处理扩展，与本次验证环境一致。模块通过 根目录的 `pyproject.toml` 映射注册为 `lerobot_policy_humanego`，安装包携带原策略依赖的六个共享源模块，不需要部署训练目录。
+安装脚本向当前激活的 Conda 环境安装依赖，请勿在训练或仿真环境中运行。SAM2 神经网络使用 CUDA，安装时关闭可选 CUDA 后处理扩展。安装包携带策略依赖及 `preprocess_stereo.StereoDepth` 和 `_common`。单独部署时也要保留配置文件的相对目录结构。
 
 本机验证环境名为 `HumanEgo-inference`，可以执行 `conda activate HumanEgo-inference`。
 
@@ -28,7 +28,8 @@ bash setup.sh inference
 
 | 文件 | 内容 |
 | --- | --- |
-| `cfg/inference/params.yaml` | 默认任务、感知模型 revision、深度范围、场景超时、绘图与部署设置 |
+| `cfg/inference/params.yaml` | 默认任务、感知模型 revision、双目配置路径、场景超时、绘图与部署设置 |
+| `cfg/preprocess_stereo/base/StereoDepth.yaml` | 与训练数据预处理共用的双目算法、缩放、迭代和深度范围 |
 | `cfg/inference/tasks/<task>.yaml` | 任务的 checkpoint、放置区域与物体提示词 |
 | `intrinsics.yaml` | 左右校正内参、`image_size_hw: [480,640]`、`rectified: true` |
 | `extrinsics.yaml` | 米制 `T_left_from_right`、`T_EE_from_hand` |
@@ -41,10 +42,21 @@ bash setup.sh inference
 
 提供的原始相机内参、畸变和左右相机外参记录在 `cfg/inference/stereo_raw_calibration.yaml`，供标定使用，运行时不读取。`extrinsics.yaml` 的水平校正基线 0.060039595 m 是原始平移向量的长度，须核对客户端实际校正映射；左右校正内参由 `stereoRectify`（`CALIB_ZERO_DISPARITY`，`alpha=0`，640×480）的 P1/P2 左上角计算；原始文件同时记录 R1/R2 和 P1/P2。服务端接收已校正图像，不再次校正；上线前须核对客户端映射和实际图像。
 
+### 双目深度
+
+`perception.stereo.config_path` 指向训练预处理使用的 `StereoDepth.yaml`。默认使用 FoundationStereo ViT-Small（11-33-40）、0.5 倍输入、16 次迭代、混合精度和 0.12–2.50 m 深度范围。在线和离线调用同一个 `estimate_stereo_depth_mm`。两端分别使用各自校正投影的焦距与基线。PICO 将深度映回原始左目后过滤，BRX 保持校正左目网格。有效深度均按毫米取整后解码为米，在线无效点保留 NaN 和有效掩膜。
+
+准备与预处理相同的 FoundationStereo 源码、权重、同目录的 `cfg.yaml` 及 DINOv2、EdgeNeXt 缓存。以下示例假设 FoundationStereo 和 HumanEgo 同级。也可在 `params.yaml` 的 `perception.stereo.repo_path`、`ckpt_path` 指定本机路径，优先于共享 YAML 和环境变量。权重缺失时启动失败，禁止自动回退到 SGBM。对照实验可显式引用后端为 `sgbm` 的配置文件。
+
 ```bash
+conda activate humanego-inference
+export FOUNDATION_STEREO_REPO="$(realpath ../FoundationStereo)"
+export FOUNDATION_STEREO_CKPT="$FOUNDATION_STEREO_REPO/pretrained_models/11-33-40/model_best_bp2.pth"
 python -m inference.config --config_path cfg/inference/params.yaml --validate-runtime
 humanego-policy-server --config_path cfg/inference/params.yaml
 ```
+
+启动预热使用空白双目图，不创建场景。默认 `events` 模式仅在初始定位和释放后需要重定位时计算深度，双臂共享同一帧结果，reset 保留模型。运行目录的 `config.json` 包含解析后的参数及深度配置、模型权重和配套配置的 SHA-256。`full` 诊断在实际计算时写入 `stereo/depth_stats.json`，记录后端、参数、耗时和有效像素比例。
 
 两个命令均可用 `--task <name>` 选择本次运行的任务。以下命令选择 `serve_bread`，并沿用 `params.yaml` 的 `deployment.name`。
 
@@ -145,7 +157,7 @@ deployment:
 | 模块 | 职责 |
 | --- | --- |
 | `config.py` / `data_types.py` | 配置检查、数据与场景容器；不构造模型或硬件 |
-| `stereo.py` | SGBM128/窗口5、左右一致性、0.15–2.5m 深度过滤、内侧轮廓采样与 MAD 过滤 |
+| `stereo.py` | 校正双目接入共享深度估计、内侧轮廓采样与 MAD 过滤 |
 | `perception.py` | 常驻 DINO/SAM2/LaMa、复用训练 `pca1`、物体更新及抓取传播 |
 | `rendering.py` | 1624×1232 训练画布、局部 -Y 夹爪、训练配色和点序 |
 | `processor_humanego.py` | 输入检查、感知编排、场景 reset、组装内存中的处理器 |

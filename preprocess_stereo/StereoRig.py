@@ -24,6 +24,7 @@ from scipy.spatial.transform import Rotation, Slerp
 from tqdm import tqdm
 
 from ._common import AsyncImageWriter, frame_dir, read_image, write_json
+from .StereoDepth import disparity_to_depth
 
 
 HEAD_OFFSET = (-0.05057, -0.01874, 0.04309)
@@ -491,13 +492,10 @@ class StereoRig:
                          out=np.zeros_like(sampled))
 
     def disparity_to_left_depth(self, disparity_px, valid_mask, min_depth_m, max_depth_m):
-        disparity = np.asarray(disparity_px, dtype=np.float32)
-        valid = valid_mask & np.isfinite(disparity) & (disparity > 0)
-        depth_rect = np.divide(self.focal_baseline_px_m, disparity, where=valid,
-                               out=np.zeros_like(disparity))
-        depth = self.unrectify_depth_to_left(depth_rect)
-        depth[(depth < min_depth_m) | (depth > max_depth_m)] = 0
-        return depth
+        return disparity_to_depth(
+            disparity_px, valid_mask, self.focal_baseline_px_m, min_depth_m, max_depth_m,
+            unrectify=self.unrectify_depth_to_left,
+        )
 
     def sampson_epipolar_error(self, pts_left, pts_right):
         left = np.column_stack((pts_left, np.ones(len(pts_left))))

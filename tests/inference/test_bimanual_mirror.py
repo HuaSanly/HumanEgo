@@ -93,7 +93,9 @@ def test_startup_policy_probe_returns_mode_shape(mode, size):
 
 
 def test_pose_and_pixel_mirroring():
-    real = pose(0.15, 0.03, 1.0).astype(np.float64)
+    # Avoid rounding the synthetic integer-pixel projection through float32.
+    real = np.eye(4)
+    real[:3, 3] = [0.15, 0.03, 1.0]
     real[:3, :3] = Rotation.from_euler("xyz", [12, -31, 44], degrees=True).as_matrix()
     virtual = mirror_pose(real)
     np.testing.assert_array_equal(mirror_pose(virtual), real)

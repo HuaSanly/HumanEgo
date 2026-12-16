@@ -389,6 +389,10 @@ class ScaffoldTests(unittest.TestCase):
         shutil.copytree(TASKS, tasks_dir)
         params_path = directory / "params.yaml"
         params = yaml.safe_load(params_path.read_text())
+        stereo = params["perception"]["stereo"]
+        stereo["config_path"] = str((PARAMS.parent / stereo["config_path"]).resolve())
+        stereo["ckpt_path"] = "model/stereo.pth"
+        stereo["repo_path"] = "model"
         params["tasks_dir"] = "tasks"
         params["deployment"]["diagnostic_dir"] = "diagnostics"
         params_path.write_text(yaml.safe_dump(params))
@@ -399,7 +403,9 @@ class ScaffoldTests(unittest.TestCase):
         model = directory / "model"
         model.mkdir()
         # Only exercise file readiness; these are not loadable model artifacts.
-        for name in ("latest.pt", "config.json", "dataset_stats.json"):
+        (model / "core").mkdir()
+        for name in ("latest.pt", "config.json", "dataset_stats.json", "stereo.pth", "cfg.yaml",
+                     "core/foundation_stereo.py"):
             (model / name).touch()
         config = load_config(params_path)
         K = [[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]
@@ -410,6 +416,22 @@ class ScaffoldTests(unittest.TestCase):
         config.extrinsics["T_left_from_right"] = baseline.tolist()
         config.extrinsics["T_EE_from_hand"] = np.eye(4).tolist()
         return config
+
+    def test_stereo_requires_weights_and_rejects_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.make_complete_config(directory)
+            (Path(directory) / "model/stereo.pth").unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "stereo.pth"):
+                validate_runtime_config(config)
+            params = yaml.safe_load(config.source.read_text())
+            stereo = params["perception"]["stereo"]
+            settings = yaml.safe_load(Path(stereo["config_path"]).read_text())
+            settings["fallback_to_sgbm"] = True
+            stereo["config_path"] = "depth.yaml"
+            (Path(directory) / "depth.yaml").write_text(yaml.safe_dump(settings))
+            config.source.write_text(yaml.safe_dump(params))
+            with self.assertRaisesRegex(ValueError, "fallback_to_sgbm"):
+                load_config(config.source)
 
     def test_ready_config_requires_checkpoint_sidecars(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 from sys import float_info
@@ -80,6 +81,35 @@ def _read_task(path: Path, name: str) -> dict[str, Any]:
 
 def _is_finite_number(value: Any) -> bool:
     return type(value) in (int, float) and -float_info.max <= value <= float_info.max
+
+
+def _stereo_settings(settings: dict, source: Path) -> dict:
+    """Read the same algorithm settings as preprocessing. Only asset paths vary by host."""
+    if not isinstance(settings, dict) or "config_path" not in settings:
+        raise ValueError("perception.stereo.config_path must reference StereoDepth.yaml")
+    unknown = settings.keys() - {"config_path", "repo_path", "ckpt_path"}
+    if unknown:
+        raise ValueError(f"Move stereo algorithm settings to StereoDepth.yaml: {sorted(unknown)}")
+    path = _resolve_path(settings["config_path"], source)
+    cfg = _read_yaml(path)
+    backend = cfg.get("backend")
+    if backend not in ("foundation_stereo", "sgbm") or not isinstance(cfg.get(backend), dict):
+        raise ValueError(f"{path}: expected a configured foundation_stereo or sgbm backend")
+    if cfg.get("fallback_to_sgbm", False) is not False:
+        raise ValueError(f"{path}: inference requires fallback_to_sgbm: false")
+    lo, hi = cfg.get("min_depth_m"), cfg.get("max_depth_m")
+    if not (_is_finite_number(lo) and _is_finite_number(hi) and 0 < lo < hi <= 65.535):
+        raise ValueError(f"{path}: invalid stereo min_depth_m or max_depth_m")
+    if backend == "foundation_stereo":
+        model = cfg[backend]
+        for key, env in (("repo_path", "FOUNDATION_STEREO_REPO"), ("ckpt_path", "FOUNDATION_STEREO_CKPT")):
+            if settings.get(key):
+                model[key] = str(_resolve_path(settings[key], source))
+            elif model.get(key):
+                model[key] = str(_resolve_path(model[key], path))
+            elif os.environ.get(env):
+                model[key] = str(Path(os.environ[env]).expanduser().resolve())
+    return cfg | {"config_path": str(path)}
 
 
 def _grasp_assist_settings(settings: Any, prompts: dict[str, str]) -> dict[str, Any]:
@@ -389,6 +419,7 @@ def load_config(
         "events",
     ):
         raise ValueError("perception.object_update_mode must be continuous or events")
+    perception["stereo"] = _stereo_settings(perception.get("stereo"), source)
     _validate_pose_settings(perception, prompts)
     for key in ("dino_precision", "sam_precision"):
         if perception.get("segmentation", {}).get(key, "float32") not in (
@@ -530,7 +561,7 @@ def validate_runtime_config(config: InferenceConfig) -> None:
 
     for file in policy_files(config).values():
         if not file.is_file():
-            raise FileNotFoundError(f"Required policy file is missing: {file}")
+            raise FileNotFoundError(f"Required inference file is missing: {file}")
 
 
 def policy_files(config: InferenceConfig) -> dict[str, Path]:
@@ -542,6 +573,16 @@ def policy_files(config: InferenceConfig) -> dict[str, Path]:
     }
     if config.policy.get("noise_path") is not None:
         files["noise"] = Path(config.policy["noise_path"])
+    stereo = config.perception["stereo"]
+    files["stereo_config"] = Path(stereo["config_path"])
+    if stereo["backend"] == "foundation_stereo":
+        model = stereo["foundation_stereo"]
+        if not model.get("ckpt_path"):
+            raise ValueError("Set perception.stereo.ckpt_path or FOUNDATION_STEREO_CKPT")
+        files["stereo_checkpoint"] = Path(model["ckpt_path"])
+        files["stereo_model_config"] = files["stereo_checkpoint"].with_name("cfg.yaml")
+        if model.get("repo_path"):
+            files["stereo_source"] = Path(model["repo_path"]) / "core/foundation_stereo.py"
     return files
 
 
@@ -560,6 +601,7 @@ def main() -> None:
         print(f"Task: {config.task}")
         print(f"Task config: {config.task_source}")
     print(f"Checkpoint: {config.policy['ckpt']}")
+    print(f"Stereo backend: {config.perception['stereo']['backend']}")
     print("Stereo images: RGB uint8, each 640x480")
 
 

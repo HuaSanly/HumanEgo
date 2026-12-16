@@ -32,6 +32,11 @@ def main():
         "perception": config.perception | {"erase_prompt": "human arms . human hands ."},
         "deployment": config.deployment | {"name": "humanego-recording-validation"},
     }
+    stereo = config.perception["stereo"]
+    params["perception"]["stereo"] = {
+        "config_path": stereo["config_path"],
+        **{key: stereo.get("foundation_stereo", {}).get(key) for key in ("repo_path", "ckpt_path")},
+    }
     (folder / "params.yaml").write_text(yaml.safe_dump(params, sort_keys=False))
     cam = source["cameras"]
     h, w = 480, 640

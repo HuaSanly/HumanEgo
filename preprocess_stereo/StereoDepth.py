@@ -3,7 +3,9 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from importlib import import_module
+import importlib
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -12,16 +14,14 @@ import cv2
 import numpy as np
 from tqdm import tqdm
 
-from utils.utils_math import time_it
-
 from ._common import AsyncImageWriter, frame_dir, read_image, read_json, write_json
 
 
 @dataclass(frozen=True)
 class StereoDepthResult:
     disparity_px: np.ndarray  # rectified left pixel grid
-    depth_m: np.ndarray      # original undistorted left pixel grid
-    valid_mask: np.ndarray   # original undistorted left pixel grid
+    depth_m: np.ndarray      # output left grid, in metres
+    valid_mask: np.ndarray   # same grid as depth_m
 
 
 def encode_depth_mm(depth_m, valid_mask) -> np.ndarray:
@@ -34,6 +34,35 @@ def encode_depth_mm(depth_m, valid_mask) -> np.ndarray:
 
 def decode_depth_mm(depth_u16) -> np.ndarray:
     return np.asarray(depth_u16, dtype=np.float32) / np.float32(1000)
+
+
+def disparity_to_depth(disparity_px, valid_mask, focal_baseline_px_m, min_depth_m,
+                       max_depth_m, *, unrectify=None):
+    """Convert full-resolution rectified disparity to Z in the output left frame."""
+    if not np.isfinite(focal_baseline_px_m) or focal_baseline_px_m <= 0:
+        raise ValueError("Stereo focal length times baseline must be positive")
+    if not 0 < min_depth_m < max_depth_m <= 65.535:
+        raise ValueError("Stereo depth range must fit positive uint16 millimetres")
+    disparity = np.asarray(disparity_px, dtype=np.float32)
+    valid = valid_mask & np.isfinite(disparity) & (disparity > 0)
+    depth = np.divide(float(focal_baseline_px_m), disparity, where=valid,
+                      out=np.zeros_like(disparity))
+    # PICO exports to its original left grid. BRX images are already rectified.
+    if unrectify is not None:
+        depth = unrectify(depth)
+    depth[(depth < min_depth_m) | (depth > max_depth_m)] = 0
+    return depth
+
+
+def estimate_stereo_depth_mm(matcher, left_rect_rgb, right_rect_rgb, focal_baseline_px_m,
+                             cfg, *, unrectify=None):
+    """Shared RGB pair to disparity and the exact uint16 depth used by the training reader."""
+    disparity, valid = matcher.predict_disparity(left_rect_rgb, right_rect_rgb)
+    depth = disparity_to_depth(
+        disparity, valid, focal_baseline_px_m, float(cfg["min_depth_m"]),
+        float(cfg["max_depth_m"]), unrectify=unrectify,
+    )
+    return disparity, encode_depth_mm(depth, depth > 0)
 
 
 def read_depth(path):
@@ -167,7 +196,16 @@ class FoundationStereoMatcher(BaseStereoMatcher):
             self.torch = torch
             if not torch.cuda.is_available():
                 raise RuntimeError("FoundationStereo requires a CUDA-enabled PyTorch environment")
-            model_class = _foundation_class(cfg.get("repo_path") or os.environ.get("FOUNDATION_STEREO_REPO"))
+            # NVlabs Utils.py calls importlib.reload(logging) at import time,
+            # which disconnects the server's handlers and existing loggers.
+            reload_module = importlib.reload
+            try:
+                importlib.reload = lambda module: module if module is logging else reload_module(module)
+                model_class = _foundation_class(
+                    cfg.get("repo_path") or os.environ.get("FOUNDATION_STEREO_REPO")
+                )
+            finally:
+                importlib.reload = reload_module
             model_cfg = OmegaConf.load(model_yaml)
             if model_cfg.get("vit_size", sizes[variant]) != sizes[variant]:
                 raise ValueError(f"Checkpoint vit_size disagrees with variant {variant}")
@@ -280,8 +318,13 @@ class StereoDepthGenerator:
         self.export_video = export_video
         self.keep_matcher_loaded = keep_matcher_loaded
 
-    @time_it
     def run(self):
+        # Keep importing the shared stereo API independent of torch.
+        from utils.utils_math import time_it
+
+        return time_it(type(self)._run)(self)
+
+    def _run(self):
         cfg = self.cfg
         min_d, max_d = float(cfg["min_depth_m"]), float(cfg["max_depth_m"])
         if not 0 < min_d < max_d <= 65.535:
@@ -310,19 +353,20 @@ class StereoDepthGenerator:
                     folder = frame_dir(self.session, idx)
                     left = read_image(folder / "rgb.png")
                     right = read_image(folder / "rgb_right.png")
-                    rectified = self.rig.rectify_pair(left, right)
-                    disparity, valid_disp = matcher.predict_disparity(
-                        *(cv2.cvtColor(image, cv2.COLOR_BGR2RGB) for image in rectified)
+                    left_rect, right_rect = self.rig.rectify_pair(left, right)
+                    _, encoded = estimate_stereo_depth_mm(
+                        matcher, cv2.cvtColor(left_rect, cv2.COLOR_BGR2RGB),
+                        cv2.cvtColor(right_rect, cv2.COLOR_BGR2RGB),
+                        self.rig.focal_baseline_px_m, cfg,
+                        unrectify=self.rig.unrectify_depth_to_left,
                     )
-                    depth = self.rig.disparity_to_left_depth(disparity, valid_disp, min_d, max_d)
-                    result = StereoDepthResult(disparity, depth, depth > 0)
-                    encoded = encode_depth_mm(result.depth_m, result.valid_mask)
                     images.submit(folder / "depth_stereo.png", encoded)
                     valid = encoded != 0
                     histogram += np.bincount(encoded.ravel(), minlength=65536)
                     frames.append({"idx": idx, "valid_ratio": float(valid.mean()),
                                    "median_depth_m": float(np.median(encoded[valid]) / 1000) if valid.any() else None})
                     if writer is not None:
+                        depth = decode_depth_mm(encoded)
                         fraction = np.clip((depth - min_d) / (max_d - min_d), 0, 1)
                         colors = cv2.applyColorMap(np.uint8(255 * (1 - fraction)), cv2.COLORMAP_TURBO)
                         colors[~valid] = 0

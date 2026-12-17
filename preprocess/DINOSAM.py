@@ -94,7 +94,7 @@ class DINOSAMEngine:
             self.predictor.set_image(image)
 
     @torch.inference_mode()
-    def predict_frame_internal(self, image_np, text_prompt, *, box_threshold=None):
+    def predict_frame_internal(self, image_np, text_prompt, *, box_threshold=None, top1=False):
         """Internal prediction function using pre-set image in predictor."""
         image_pil = Image.fromarray(cv2.cvtColor(image_np, cv2.COLOR_BGR2RGB))
         W, H = image_pil.size
@@ -113,6 +113,11 @@ class DINOSAMEngine:
         
         if len(filtered_boxes) == 0:
             return None, 0.0, None, None
+
+        if top1 and len(filtered_boxes) > 1:
+            best_idx = int(filtered_logits.max(-1)[0].argmax().item())
+            filtered_logits = filtered_logits[best_idx:best_idx + 1]
+            filtered_boxes = filtered_boxes[best_idx:best_idx + 1]
 
         confidences = filtered_logits.max(-1)[0].cpu().numpy()
         avg_conf = np.mean(confidences)
@@ -194,7 +199,7 @@ class DINOSAM:
         return mask_out
     
 
-    def process_and_save(self, image_path, prompts_dict, return_vis=True, *, box_threshold=None, image_writer=None):
+    def process_and_save(self, image_path, prompts_dict, return_vis=True, *, box_threshold=None, object_top1=None, image_writer=None):
         """Process multiple prompts and save individual/combined masks."""
         if not os.path.exists(image_path): return None, 0
         
@@ -205,6 +210,7 @@ class DINOSAM:
         combined_all_mask = np.zeros((img.shape[0], img.shape[1]), dtype=np.uint8)
         save = write_image if image_writer is None else image_writer.submit
         threshold = self.cfg.box_threshold if box_threshold is None else box_threshold
+        use_top1 = bool(getattr(self.cfg, "object_top1", False)) if object_top1 is None else bool(object_top1)
         
         self.engine.set_image(img)
         last_vis = None
@@ -215,7 +221,9 @@ class DINOSAM:
             prompts_count += 1 
 
             t_start = time.perf_counter()
-            mask, avg_conf, boxes, box_confs = self.engine.predict_frame_internal(img, prompt, box_threshold=threshold)
+            mask, avg_conf, boxes, box_confs = self.engine.predict_frame_internal(
+                img, prompt, box_threshold=threshold, top1=(use_top1 and key.startswith("obj"))
+            )
             
             if return_vis:
                 if self.engine.device == "cuda":

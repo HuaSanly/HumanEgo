@@ -1,0 +1,23 @@
+AriaHands:
+  hand_selection: "right"
+
+AriaPhases:
+  v_stop_thresh: 0.05
+  w_stop_thresh: 0.18
+
+DINOSAM:
+  object_top1: true
+  dinosam_prompt:
+    obj1: "a blue-green plate ."
+    obj2: "a red cube ."
+    obj3: "a green cube ."
+    obj4: "a blue cube ."
+    arm: "human arms . human hands ."
+
+StereoObjectLifter:
+  pose_method:
+    obj1: "support_plane_dense"
+    obj2: "support_plane_dense"
+    obj3: "support_plane_dense"
+    obj4: "support_plane_dense"
+    default: "support_plane_dense"

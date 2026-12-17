@@ -81,7 +81,7 @@ class _DinoSamWorker:
         wait_for_frame_worker(self.proc, "DINOSAM")
         print("║ [DINOSAM] Worker subprocess is READY.")
 
-    def process(self, image_path, prompts_dict, return_vis=True, *, box_threshold=None, defer_writes=False):
+    def process(self, image_path, prompts_dict, return_vis=True, *, box_threshold=None, object_top1=False, defer_writes=False):
         """
         Sends a processing request to the persistent worker.
         """
@@ -95,6 +95,7 @@ class _DinoSamWorker:
             "image_path": os.fspath(image_path),
             "prompts_dict": prompts_dict,
             "box_threshold": box_threshold,
+            "object_top1": bool(object_top1),
             "vis_path": tmp_vis,
             "defer_writes": defer_writes,
         }
@@ -153,7 +154,7 @@ def run_dinosam(*, cfg_path, image_path, prompts_dict=None, return_vis=True, def
     if prompts_dict is None:
         prompts_dict = cfg.dinosam_prompt
     return worker.process(image_path, dict(prompts_dict), return_vis, box_threshold=cfg.box_threshold,
-                          defer_writes=defer_writes)
+                          object_top1=bool(getattr(cfg, "object_top1", False)), defer_writes=defer_writes)
 
 
 def flush_dinosam_writes():
@@ -244,7 +245,8 @@ def _worker_loop(cfg_path: str):
                 with redirect_stdout(sys.stderr):
                     vis, count = dino.process_and_save(
                         req["image_path"], req["prompts_dict"], return_vis=req["vis_path"] is not None,
-                        box_threshold=req["box_threshold"], image_writer=writer,
+                        box_threshold=req["box_threshold"], object_top1=req.get("object_top1", False),
+                        image_writer=writer,
                     )
                 if not req["defer_writes"]:
                     writer.flush()

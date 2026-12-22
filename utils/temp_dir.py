@@ -6,7 +6,7 @@ import os
 import tempfile
 from typing import Optional
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 PROJECT_TMP_DIR = os.path.join(PROJECT_ROOT, "tmp")
 
 
@@ -17,7 +17,7 @@ def get_project_temp_dir(subdir: Optional[str] = None) -> str:
     ``<repo>/tmp`` (already ignored by ``.gitignore``).
     """
     override = os.environ.get("HUMANEGO_TMP_DIR")
-    base = os.path.abspath(override) if override else PROJECT_TMP_DIR
+    base = os.path.realpath(override) if override else PROJECT_TMP_DIR
     path = os.path.join(base, subdir) if subdir else base
     os.makedirs(path, exist_ok=True)
     return path

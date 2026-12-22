@@ -2,8 +2,9 @@ AriaHands:
   hand_selection: "right"
 
 AriaPhases:
-  v_stop_thresh: 0.05
-  w_stop_thresh: 0.18
+  v_stop_thresh: 0.25
+  w_stop_thresh: 0.50
+  stop_yaw_veto_deg: 60.0
 
 DINOSAM:
   object_top1: true

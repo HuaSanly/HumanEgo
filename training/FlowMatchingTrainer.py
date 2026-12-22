@@ -36,6 +36,8 @@ from scipy.optimize import linear_sum_assignment
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
+from utils.temp_dir import configure_project_temp_dir
+configure_project_temp_dir()
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt

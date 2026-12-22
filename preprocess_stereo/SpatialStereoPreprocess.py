@@ -25,6 +25,7 @@ from tqdm import tqdm
 from ._common import (FrameWorkerDisconnectedError, atomic_write_text, frame_dir, is_cuda_failure,
                       read_image, read_json, write_json)
 from .StereoRig import HEAD_OFFSET, HEAD_REFERENCE
+from utils.temp_dir import configure_project_temp_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = 1
@@ -477,6 +478,7 @@ def process_batch(args: argparse.Namespace) -> int:
     if not sources:
         raise ValueError(f"No direct MP4 files in {input_dir}")
     os.chdir(ROOT)
+    configure_project_temp_dir()
     for executable in ("ffmpeg", "ffprobe"):
         if shutil.which(executable) is None:
             raise RuntimeError(f"Required executable missing: {executable}")
@@ -722,6 +724,7 @@ def _worker(job, connection):
         if os.name != "nt":
             os.setsid()
         os.chdir(ROOT)
+        configure_project_temp_dir()
         if job is not None:
             result = _worker_result(job)
             result.pop("restart", None)

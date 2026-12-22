@@ -15,9 +15,14 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
+SIM_DIR = os.path.dirname(HERE)
+REPO_ROOT = os.path.dirname(SIM_DIR)
+for _p in (REPO_ROOT, SIM_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from humanego_sim.robots import ASSETS, ROBOTS  # noqa: E402
+from utils.temp_dir import get_project_temp_dir  # noqa: E402
 
 MENAGERIE = "https://github.com/google-deepmind/mujoco_menagerie.git"
 
@@ -41,7 +46,7 @@ def main(names):
             jobs.append((ex["dest"], ex))
     if not jobs:
         return
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=get_project_temp_dir("sim")) as tmp:
         sparse_clone(sorted({j[1]["menagerie"] for j in jobs}), tmp)
         for dest, f in jobs:
             out = os.path.join(ASSETS, "robots", dest)

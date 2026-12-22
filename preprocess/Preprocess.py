@@ -59,6 +59,7 @@ from preprocess.HandTrackingComparison import run_hand_tracking_comparison, HAND
 from utils.utils_media import create_video_from_frames
 from utils.utils_math import time_it
 from utils.utils_io import load_cfg_dynamic_task
+from utils.temp_dir import configure_project_temp_dir
 
 
 def _dedup_preserve_order(paths):
@@ -115,6 +116,7 @@ class Preprocess:
     The master orchestrator class executing the end-to-end preprocessing pipeline.
     """
     def __init__(self, mps_path, cfg_path, task, export_video, export_gif, *, object_window_masks=False):
+        configure_project_temp_dir()
 
         self.mps_path = mps_path
         self.cfg_path = cfg_path

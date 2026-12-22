@@ -53,6 +53,7 @@ from scipy.spatial.transform import Rotation, Slerp
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from utils.temp_dir import configure_project_temp_dir, get_project_temp_dir
 VERSION = 1
 HEAD_OFFSET = (-0.05057, -0.01874, 0.04309)
 HEAD_AXES = np.array([[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]])
@@ -384,7 +385,7 @@ def extract_images(source: Path, session: Path, recording: SpatialRecording, tra
                f"0:{recording.rgb_index}", "-an", "-sn", "-dn", "-vf",
                f"crop={width}:{height}:0:0", "-vsync", "0", "-threads", "1",
                "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
-    with tempfile.TemporaryFile() as errors:
+    with tempfile.TemporaryFile(dir=get_project_temp_dir("spatial_video")) as errors:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors)
         try:
             for original in range(len(recording.rgb_timestamps_ns)):
@@ -747,6 +748,7 @@ def _check_prompts(settings: dict) -> None:
 def _worker(job: dict, connection) -> None:
     os.setsid()
     os.chdir(ROOT)
+    configure_project_temp_dir()
     try:
         pipeline = _pipeline_class()
         if job.get("preflight"):
@@ -874,6 +876,7 @@ def process_batch(args: argparse.Namespace) -> int:
     if not sources:
         raise ValueError(f"No direct MP4 files in {input_dir}")
     os.chdir(ROOT)
+    configure_project_temp_dir()
     for executable in ("ffmpeg", "ffprobe"):
         if shutil.which(executable) is None:
             raise RuntimeError(f"Required executable missing: {executable}")

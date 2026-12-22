@@ -13,14 +13,20 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 from playwright.async_api import async_playwright
+from utils.temp_dir import get_project_temp_dir
 
 
 async def main(a):
     W, H = map(int, a.size.split("x"))
-    tmp = tempfile.mkdtemp(prefix="rec_")
+    tmp = tempfile.mkdtemp(prefix="rec_", dir=get_project_temp_dir("sim"))
     async with async_playwright() as p:
         b = await p.chromium.launch(args=["--use-angle=vulkan", "--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan",
                                           "--ignore-gpu-blocklist", "--enable-gpu", "--no-sandbox"])

@@ -27,8 +27,14 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from typing import Dict, List, Optional, Tuple
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from utils.temp_dir import get_project_temp_dir  # noqa: E402
 
 import numpy as np
 
@@ -299,7 +305,7 @@ def pack_rollout_file(json_path: str, bin_path: Optional[str] = None, verify: bo
 # ============================================================================ policy videos
 def encode_policy_video(frames_bgr: List[np.ndarray], out: str, fps: float):
     """Policy-input video (one tile per arm) at the packed settings."""
-    tmp = tempfile.mkdtemp(prefix="polvid_")
+    tmp = tempfile.mkdtemp(prefix="polvid_", dir=get_project_temp_dir("sim"))
     try:
         import cv2
         for i, im in enumerate(frames_bgr):

@@ -25,6 +25,7 @@ from tqdm import tqdm
 
 from ._common import AsyncImageWriter, frame_dir, read_image, write_json
 from .StereoDepth import disparity_to_depth
+from utils.temp_dir import get_project_temp_dir
 
 
 HEAD_OFFSET = (-0.05057, -0.01874, 0.04309)
@@ -198,7 +199,7 @@ def _timestamp_ns(pts: int, time_base: str, metadata: dict) -> int:
 
 def _copy_timing_and_head(path, rgb_index, head_index):
     """Copy the selected streams with all other MOV media samples discarded."""
-    with tempfile.TemporaryDirectory(prefix="pico_stereo_") as directory:
+    with tempfile.TemporaryDirectory(prefix="pico_stereo_", dir=get_project_temp_dir("stereo_rig")) as directory:
         head_path = Path(directory) / "head.bin"
         command = [
             "ffmpeg", "-v", "error", "-nostdin", "-xerror",
@@ -564,7 +565,7 @@ def extract_stereo_images_and_metadata(source, session, recording, trajectory, r
                "-threads", "4", "-i", str(source),
                "-map", f"0:{recording.rgb_index}", "-an", "-sn", "-dn", "-vsync", "0",
                "-threads", "1", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
-    with AsyncImageWriter() as images, tempfile.TemporaryFile() as errors:
+    with AsyncImageWriter() as images, tempfile.TemporaryFile(dir=get_project_temp_dir("stereo_rig")) as errors:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors)
         try:
             for original in tqdm(range(len(recording.rgb_timestamps_ns)), desc="Stereo RGB"):

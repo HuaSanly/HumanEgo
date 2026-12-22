@@ -39,6 +39,7 @@ from preprocess_stereo._common import (
     AsyncImageWriter, close_frame_worker, load_frame_worker_config,
     request_frame_worker, wait_for_frame_worker, write_image,
 )
+from utils.temp_dir import configure_project_temp_dir, get_project_temp_dir
 
 # =========================================================
 # Persistent DINOSAM Worker
@@ -62,6 +63,8 @@ class _DinoSamWorker:
         
         # Optimize VRAM allocation to prevent sub-processes from hogging all memory
         env["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+        tmp_dir = configure_project_temp_dir()
+        env["TMPDIR"] = env["TEMP"] = env["TMP"] = tmp_dir
         if force_cpu:
             env["CUDA_VISIBLE_DEVICES"] = ""
 
@@ -87,8 +90,8 @@ class _DinoSamWorker:
         """
         t_start = time.perf_counter()
 
-        # Temporary path for visualization output
-        tmp_vis = os.path.join(tempfile.gettempdir(), f"dino_vis_{uuid.uuid4().hex}.png") if return_vis else None
+        # Temporary path for visualization output (inside repo tmp, bypassing system /tmp)
+        tmp_vis = os.path.join(get_project_temp_dir("dinosam"), f"dino_vis_{uuid.uuid4().hex}.png") if return_vis else None
 
         req = {
             "cmd": "process",
@@ -267,4 +270,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.worker:
+        configure_project_temp_dir()
         _worker_loop(args.cfg_path)

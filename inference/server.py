@@ -36,6 +36,7 @@ from .configuration_humanego import HumanEgoConfig
 from .modeling_humanego import HumanEgoPolicy
 from .processor_humanego import make_humanego_pre_post_processors
 from .runtime_logging import LoggedSessionWorker, LoggedZenohTransport
+from utils.temp_dir import configure_project_temp_dir
 
 logger = logging.getLogger(__name__)
 SEMANTICS_BY_ARM_MODE = {
@@ -322,6 +323,7 @@ def serve(config: InferenceConfig) -> None:
 
 
 def main() -> None:
+    configure_project_temp_dir()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config_path", type=Path, required=True)
     parser.add_argument("--task", type=str, default=None)

@@ -23,8 +23,12 @@ from scipy.spatial.transform import Rotation
 import trimesh
 
 SIM = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(SIM))
+REPO_ROOT = SIM.parent
+for _p in (str(REPO_ROOT), str(SIM)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 from humanego_sim.robots import ASSETS  # noqa: E402
+from utils.temp_dir import get_project_temp_dir  # noqa: E402
 
 RIGHT_ARM_JOINTS = [f"ArmR{i:02d}_Joint" for i in range(2, 9)]
 RIGHT_JAW_JOINTS = ["JawBlock01_Joint", "JawBlock02_Joint"]
@@ -91,7 +95,7 @@ def import_brx(source: Path, output: Path) -> Path:
     extension = ET.SubElement(root, "mujoco")
     ET.SubElement(extension, "compiler", meshdir=str(mesh_dir), strippath="true",
                   discardvisual="false", fusestatic="false")
-    with tempfile.TemporaryDirectory(prefix="brx_import_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="brx_import_", dir=get_project_temp_dir("sim")) as tmp:
         path = Path(tmp) / "brx.urdf"
         ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
         model = mujoco.MjModel.from_xml_path(str(path))

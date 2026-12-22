@@ -80,6 +80,9 @@ step()  {
 # ── Project Root ──
 PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$PROJECT_ROOT"
+PROJECT_TMP="$PROJECT_ROOT/tmp"
+mkdir -p "$PROJECT_TMP"
+export TMPDIR="$PROJECT_TMP" TEMP="$PROJECT_TMP" TMP="$PROJECT_TMP"
 info "Project root: $PROJECT_ROOT"
 
 # ── Install options (single source of truth; see header for descriptions) ──
@@ -140,9 +143,10 @@ if [ "$SKIP_HARDWARE" = "1" ]; then
     info "SKIP_HARDWARE=1 — filtering out pyrealsense2 and trossen-arm"
     FILTER_PATTERN="$FILTER_PATTERN|^pyrealsense2|^trossen-arm"
 fi
-grep -v -E "$FILTER_PATTERN" requirements.txt > /tmp/requirements_filtered.txt
-$PIP install -r /tmp/requirements_filtered.txt
-rm /tmp/requirements_filtered.txt
+FILTERED_REQS="$PROJECT_TMP/requirements_filtered.txt"
+grep -v -E "$FILTER_PATTERN" requirements.txt > "$FILTERED_REQS"
+$PIP install -r "$FILTERED_REQS"
+rm -f "$FILTERED_REQS"
 
 # Ensure numpy didn't get downgraded
 NUMPY_VER=$($PYTHON -c "import numpy; print(numpy.__version__)")

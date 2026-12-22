@@ -47,6 +47,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 from huggingface_hub import hf_hub_download
+from utils.temp_dir import configure_project_temp_dir, get_project_temp_dir
 
 from preprocess_stereo._common import (
     AsyncImageWriter, close_frame_worker, load_frame_worker_config,
@@ -243,6 +244,8 @@ class _LamaWorker:
         
         env = os.environ.copy()
         env["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+        tmp_dir = configure_project_temp_dir()
+        env["TMPDIR"] = env["TEMP"] = env["TMP"] = tmp_dir
         
         print(f"║ [LAMA] Launching persistent worker...")
         self.proc = subprocess.Popen([sys.executable, "-u", "-m", "preprocess.Lama", "--worker", "--cfg_path", cfg_path],
@@ -257,7 +260,7 @@ class _LamaWorker:
         """Sends a JSON request to the worker and reads back the rendered visualization."""
         t_start = time.perf_counter()
 
-        tmp_vis = os.path.join(tempfile.gettempdir(), f"lama_vis_{uuid.uuid4().hex}.png") if return_vis else None
+        tmp_vis = os.path.join(get_project_temp_dir("lama"), f"lama_vis_{uuid.uuid4().hex}.png") if return_vis else None
         req = {"cmd": "process", "image_path": os.fspath(image_path), "frame_idx": frame_idx,
                "vis_path": tmp_vis, "input_size": input_size, "mask_dilation": mask_dilation,
                "defer_writes": defer_writes}
@@ -389,4 +392,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.worker:
+        configure_project_temp_dir()
         _worker_loop(args.cfg_path)

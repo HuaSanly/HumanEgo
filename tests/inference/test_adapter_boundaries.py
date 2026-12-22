@@ -22,7 +22,7 @@ from lerobot_policy_humanego.config import grasp_assist_for_side, load_config
 from lerobot_policy_humanego.configuration_humanego import HumanEgoConfig
 from lerobot_policy_humanego.modeling_humanego import HumanEgoPolicy, _assist_grasp_poses
 from lerobot_policy_humanego.policy import ICTPolicy
-from training.FlowMatchingModel import FlowMatchingModel
+from training.FlowMatchingModel import FlowMatchingModel, _rtc_prefix_weights
 
 
 PARAMS = Path(__file__).resolve().parents[2] / "cfg/inference/params.yaml"
@@ -155,6 +155,83 @@ def test_cached_ode_matches_forward_loop(pre_norm, region_attn, done_in_flow):
     assert {"grid_x", "grid_y"}.isdisjoint(model.state_dict())
 
 
+@pytest.mark.parametrize("schedule,interior", [
+    ("zeros", [0.0, 0.0]), ("ones", [1.0, 1.0]),
+    ("linear", [2 / 3, 1 / 3]),
+    ("exp", [(c * np.expm1(c) / np.expm1(1.0)) for c in (2 / 3, 1 / 3)]),
+])
+def test_rtc_prefix_weights(schedule, interior):
+    weights = _rtc_prefix_weights(schedule, 2, 4, 6, "cpu", torch.float32)
+    torch.testing.assert_close(weights, torch.tensor([1.0, 1.0, *interior, 0.0, 0.0], dtype=torch.float32))
+    torch.testing.assert_close(
+        _rtc_prefix_weights(schedule, 20, 10, 6, "cpu", torch.float32), torch.ones(6)
+    )
+
+
+@torch.no_grad()
+def test_guided_ode_reduces_prefix_error_and_masks_non_pose_residuals():
+    model = FlowMatchingModel(
+        single_hand=True, pred_horizon=6, max_ict=3, img_size=(8, 12), patch_size=4,
+        vision_embed_dim=16, num_decoder_layers=2, num_heads=4,
+        use_aux_obj_dynamics=True, use_done_in_flow=True,
+    ).eval()
+    # A constant vector field makes the VJP exactly the masked residual.
+    model.head_v.weight.zero_()
+    model.head_v.bias.fill_(0.25)
+    generator = torch.Generator().manual_seed(42)
+    noise = torch.randn(1, 6, model.action_dim, generator=generator)
+    target = torch.full_like(noise, 2.0)
+    channel_mask = torch.zeros(1, 1, model.action_dim)
+    channel_mask[..., :9] = 1.0
+    inputs = dict(
+        x_rgb=torch.rand(1, 3, 8, 12, generator=generator),
+        x_ict=torch.randn(1, 3, model.ict_dim, generator=generator),
+        ict_mask=torch.tensor([[True, True, False]]),
+        noise=noise, num_inference_steps=20,
+    )
+    baseline, _ = model.solve_ode_cached(**inputs)
+    with patch.object(model, "encode_context", wraps=model.encode_context) as encode:
+        guided, done, metrics = model.solve_ode_rtc_guided(
+            **inputs, prefix_target=target, channel_mask=channel_mask,
+            inference_delay=2, execution_horizon=4,
+        )
+    assert encode.call_count == 1
+    assert done is None
+    assert (guided[:, :4, :9] - target[:, :4, :9]).norm() < (
+        baseline[:, :4, :9] - target[:, :4, :9]
+    ).norm()
+    torch.testing.assert_close(guided[..., 9:], baseline[..., 9:])
+    torch.testing.assert_close(guided[:, 4:], baseline[:, 4:])
+    assert metrics["effective_horizon"] == 4 and metrics["inference_delay"] == 2
+    assert 0 < metrics["mean_guidance_norm"] <= metrics["max_guidance_norm"]
+    assert all(parameter.grad is None for parameter in model.parameters())
+
+
+@pytest.mark.parametrize("frame_mode", ["anchor_frame", "camera_frame"])
+def test_encode_ee_prefix_in_ref_round_trip(frame_mode):
+    policy = ICTPolicy.__new__(ICTPolicy)
+    policy.frame_mode = frame_mode
+    policy.pos_mean = np.array([0.1, 0.2, -0.3], np.float32)
+    policy.pos_std = np.array([0.2, 0.4, 0.6], np.float32)
+    anchor_pose = np.eye(4, dtype=np.float32)
+    anchor_pose[:3, 3] = [0.2, -0.1, 0.8]
+    anchor_pose[:3, :3] = Rotation.from_euler("xyz", [0.1, 0.4, -0.3]).as_matrix()
+    anchor = ObjectState(anchor_pose)
+    alignment = np.eye(4, dtype=np.float32)
+    alignment[:3, 3] = [-0.02, 0.04, 0.03]
+    alignment[:3, :3] = Rotation.from_euler("x", 0.6).as_matrix()
+    prefix = np.concatenate([
+        np.array([[0.5, -0.3, 0.9], [-0.1, 0.2, 1.3]]),
+        Rotation.from_euler("xyz", [[0.2, 0.3, 0.4], [0.7, -0.4, -0.1]]).as_matrix()[:, :, :2].reshape(2, 6),
+    ], axis=1).astype(np.float32)
+    poses = np.stack([
+        policy.decode_ee_in_cam(row[:3], row[3:9], anchor, alignment) for row in prefix
+    ])
+    encoded = policy.encode_ee_prefix_in_ref(poses, anchor, alignment)
+    assert encoded.dtype == np.float32
+    np.testing.assert_allclose(encoded, prefix, atol=1e-6)
+
+
 @pytest.mark.parametrize("done_in_flow", [True, False])
 def test_ict_policy_cached_ode_and_graph_cpu_fallback(tmp_path, done_in_flow):
     architecture = {
@@ -193,6 +270,31 @@ def test_ict_policy_cached_ode_and_graph_cpu_fallback(tmp_path, done_in_flow):
         for a, b in zip(actual["right"], expected["right"], strict=True):
             np.testing.assert_allclose(a, b, atol=1e-5, rtol=1e-5)
         assert actual_done == pytest.approx(expected_done, abs=1e-5, rel=1e-5)
+
+    context = {
+        "prefix_9d": np.ones((3, 9), np.float32), "inference_delay": 1,
+        "execution_horizon": 4, "prefix_attention_schedule": "exp", "max_guidance_weight": 5.0,
+    }
+    with (
+        patch.object(policy.model, "solve_ode_rtc_guided", wraps=policy.model.solve_ode_rtc_guided) as solve,
+        torch.inference_mode(),
+    ):
+        policy.infer(*inputs, rtc_context=context)
+    params = solve.call_args.kwargs
+    assert params["execution_horizon"] == 3
+    assert context["metrics"]["effective_horizon"] == 3
+    torch.testing.assert_close(params["prefix_target"][0, :3, :9], torch.ones(3, 9))
+    assert not params["prefix_target"][0, 3:].any()
+    assert not params["prefix_target"][..., 9:].any()
+    assert params["channel_mask"][..., :9].all() and not params["channel_mask"][..., 9:].any()
+
+    for empty in (context | {"prefix_9d": np.empty((0, 9), np.float32)}, context | {"execution_horizon": 0}):
+        with patch.object(policy.model, "solve_ode_rtc_guided", side_effect=AssertionError):
+            actual, actual_done = policy.infer(*inputs, rtc_context=empty)
+        assert "metrics" not in empty
+        for a, b in zip(actual["right"], expected["right"], strict=True):
+            np.testing.assert_allclose(a, b, atol=1e-5, rtol=1e-5)
+        assert actual_done == pytest.approx(expected_done, abs=1e-5)
 
 
 def test_smoothing_starts_from_each_measured_ee_pose(monkeypatch):
@@ -345,9 +447,9 @@ def test_rtc_config_defaults_validation_and_phase2_guard(grasp_assist_params):
     expected_rtc = {
         "enabled": False,
         "mode": "guided",
-        "prefix_attention_schedule": "linear",
-        "max_guidance_weight": 10.0,
-        "execution_horizon": 10,
+        "prefix_attention_schedule": "exp",
+        "max_guidance_weight": 5.0,
+        "execution_horizon": 15,
     }
     assert params["deployment"].pop("rtc") == expected_rtc
     path.write_text(yaml.safe_dump(params), encoding="utf-8")
@@ -355,7 +457,7 @@ def test_rtc_config_defaults_validation_and_phase2_guard(grasp_assist_params):
     assert loaded.deployment["rtc"] == expected_rtc
     cfg = server_config(loaded)
     assert cfg.execution.rtc.enabled is False
-    assert cfg.execution.rtc.execution_horizon == 10
+    assert cfg.execution.rtc.execution_horizon == 15
 
     params["deployment"]["rtc"] = {"enabled": True, "mode": "guided", "execution_horizon": 12}
     path.write_text(yaml.safe_dump(params), encoding="utf-8")
@@ -363,8 +465,12 @@ def test_rtc_config_defaults_validation_and_phase2_guard(grasp_assist_params):
     assert enabled.deployment["rtc"]["enabled"] is True
     assert enabled.deployment["rtc"]["execution_horizon"] == 12
     enabled.policy["num_inference_steps"] = 20
-    with pytest.raises(ValueError, match="Phase 2 guided RTC"):
+    assert server_config(enabled).execution.supported_modes == ["chunk", "rtc_guided"]
+    with patch("lerobot_policy_humanego.config.policy_files", return_value={"fixture": path}):
         validate_runtime_config(enabled)
+        enabled.deployment["rtc"]["mode"] = "trained"
+        with pytest.raises(ValueError, match="trained.*not yet implemented"):
+            validate_runtime_config(enabled)
 
     for bad, msg in (
         (None, "mapping"),
@@ -726,7 +832,30 @@ def test_grasp_assist_delays_early_close_with_smooth_ramp_and_hold(grasp_assist_
     np.testing.assert_allclose(assisted[14, 2, 3], -0.05 + 0.048)
 
 
-def test_rtc_hook_rejects_unimplemented_phase2_calls():
+@pytest.mark.parametrize("close_step", [5, 16])
+def test_grasp_assist_rtc_delay_preserves_executing_prefix(grasp_assist_settings, close_step):
+    _, prepared, _ = adapter_input()
+    prepared.scene.objects["bread"].T_in_cam[:3, 3] = [0, 0, 0.048]
+    poses = np.tile(np.eye(4), (50, 1, 1))
+    poses[:4, 0, 3] = np.arange(4) * 0.001
+    grasp = np.full((50, 1), 0.2, np.float32)
+    grasp[1] = 0.9  # A closing step already in the executing prefix must be ignored.
+    grasp[close_step:] = 0.9
+    settings = grasp_assist_settings | {"target_object_key": "bread", "position_gain": 1.0}
+    assisted, assisted_grasp, meta = _assist_grasp_poses(
+        poses, grasp, prepared.scene, np.eye(4), settings, rtc_delay=4,
+    )
+    np.testing.assert_array_equal(assisted[:5], poses[:5])
+    np.testing.assert_array_equal(assisted_grasp[:4], grasp[:4])
+    assert meta["rtc_delay"] == 4 and meta["close_idx"] == close_step
+    effective_close = meta["effective_close_idx"]
+    assert effective_close == max(12, close_step)
+    np.testing.assert_allclose(assisted[effective_close, 2, 3], 0.048)
+    assert np.diff(assisted[4:effective_close + 1, 2, 3]).max() < 0.012
+
+
+def test_rtc_hook_rejects_trained_rtc():
     adapter, prepared, _ = adapter_input()
-    with pytest.raises(NotImplementedError, match="Phase 2 guided RTC"):
+    adapter.rtc = {"enabled": False, "mode": "trained"}
+    with pytest.raises(NotImplementedError, match="Trained RTC"):
         adapter.predict_action_chunk(prepared, rtc_context={"inference_delay": 4})

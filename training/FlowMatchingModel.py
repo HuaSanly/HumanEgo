@@ -22,6 +22,21 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from typing import Dict, Tuple, Optional
 
+
+def _rtc_prefix_weights(schedule: str, start: int, end: int, total: int, device, dtype) -> torch.Tensor:
+    end = min(max(0, end), total)
+    start = min(max(0, start), end)
+    weights = torch.zeros(total, device=device, dtype=dtype)
+    weights[:start] = 1.0
+    if schedule == "ones":
+        weights[start:end] = 1.0
+    elif schedule in ("linear", "exp"):
+        c = torch.linspace(1, 0, end - start + 2, device=device, dtype=dtype)[1:-1]
+        weights[start:end] = c * torch.expm1(c) / (math.e - 1.0) if schedule == "exp" else c
+    elif schedule != "zeros":
+        raise ValueError(f"Unknown RTC prefix attention schedule: {schedule!r}")
+    return weights
+
 # ------------------------------------------------------------
 # 1. Positional Embeddings
 # ------------------------------------------------------------
@@ -413,6 +428,61 @@ class FlowMatchingModel(nn.Module):
             for i in range(num_inference_steps):
                 x_t = x_t + self.decode_step(x_t, t_embs[i:i + 1], cross_kv, cross_attn_bias) * dt
         return x_t, done_logit
+
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def solve_ode_rtc_guided(
+        self, *, x_rgb, x_ict, ict_mask, noise, num_inference_steps: int,
+        prefix_target: torch.Tensor, channel_mask: torch.Tensor,
+        inference_delay: int, execution_horizon: int,
+        prefix_attention_schedule: str = "exp", max_guidance_weight: float = 5.0,
+        anchor_uv=None, x_pcd=None, t_grid=None,
+    ):
+        """Apply PiGDM prefix guidance to the native noise-to-data Euler solve."""
+        cross_kv, cross_attn_bias, done_logit = self.encode_context(
+            x_rgb=x_rgb, x_ict=x_ict, ict_mask=ict_mask, x_pcd=x_pcd, anchor_uv=anchor_uv,
+        )
+        cross_kv = [(k.detach(), v.detach()) for k, v in cross_kv]
+        cross_attn_bias = cross_attn_bias.detach()
+        dt = 1.0 / num_inference_steps
+        if t_grid is None:
+            t_grid = self.ode_time_grid(noise.device, num_inference_steps)
+        t_embs = self.time_mlp(t_grid).detach()
+        horizon = min(max(0, execution_horizon), noise.shape[1])
+        delay = min(max(0, inference_delay), horizon)
+        w_time = _rtc_prefix_weights(
+            prefix_attention_schedule, delay, horizon, noise.shape[1], noise.device, noise.dtype,
+        ).view(1, -1, 1)
+        w_total = w_time * channel_mask.to(device=noise.device, dtype=noise.dtype)
+        x_t = noise.detach().clone()
+        guidance_norms = []
+        with sdpa_kernel(SDPBackend.MATH):
+            for i in range(num_inference_steps):
+                t_val = float(t_grid[i, 0].item())
+                with torch.enable_grad():
+                    x_in = x_t.detach().requires_grad_(True)
+                    v_t = self.decode_step(x_in, t_embs[i:i + 1], cross_kv, cross_attn_bias)
+                    x1_hat = x_in + (1.0 - t_val) * v_t
+                    err = (prefix_target - x1_hat) * w_total
+                    grad_x = torch.autograd.grad(x1_hat, x_in, err.detach())[0]
+                if t_val <= 1e-6:
+                    beta = max_guidance_weight
+                else:
+                    one_minus_t = max(1e-6, 1.0 - t_val)
+                    inv_r2 = (one_minus_t ** 2 + t_val ** 2) / one_minus_t ** 2
+                    beta = min(max_guidance_weight, one_minus_t / t_val * inv_r2)
+                guidance = beta * grad_x.detach()
+                # The flow integrates from noise at t=0 to data at t=1.
+                x_t = x_t + (v_t.detach() + guidance) * dt
+                guidance_norms.append(float(guidance.norm().item()))
+        metrics = {
+            "mean_guidance_norm": sum(guidance_norms) / len(guidance_norms),
+            "max_guidance_norm": max(guidance_norms),
+            "final_masked_l2": float(((prefix_target - x_t) * w_total).norm().item()),
+            "effective_horizon": horizon,
+            "inference_delay": delay,
+        }
+        return x_t, done_logit, metrics
 
     def forward(
         self,

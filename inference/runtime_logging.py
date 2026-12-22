@@ -15,10 +15,15 @@ logger = logging.getLogger(__name__)
 _request = ContextVar("humanego_request", default="request=local")
 _done_probability = ContextVar("humanego_done_probability", default=None)
 _grasp_assisted = ContextVar("humanego_grasp_assisted", default=None)
+_rtc_request_meta = ContextVar("humanego_rtc_request_meta", default=None)
 
 
 def request_tag() -> str:
     return _request.get()
+
+
+def rtc_request_metadata() -> dict | None:
+    return _rtc_request_meta.get()
 
 
 def record_done_probability(value: float, by_side: dict[str, float] | None = None) -> None:
@@ -66,6 +71,12 @@ class LoggedSessionWorker(SessionWorker):
         token = _request.set(message_tag(message))
         done_token = _done_probability.set(None)
         assist_token = _grasp_assisted.set(None)
+        rtc_meta = {
+            key: message.body[key]
+            for key in ("rtc_prefix_len_by_side", "rtc_delay_by_side", "rtc_prev_assisted_by_side")
+            if key in message.body
+        }
+        rtc_token = _rtc_request_meta.set(rtc_meta or None)
         started = time.perf_counter()
         logger.info("inference_started %s", request_tag())
         try:
@@ -112,6 +123,7 @@ class LoggedSessionWorker(SessionWorker):
             )
             raise
         finally:
+            _rtc_request_meta.reset(rtc_token)
             _grasp_assisted.reset(assist_token)
             _done_probability.reset(done_token)
             _request.reset(token)

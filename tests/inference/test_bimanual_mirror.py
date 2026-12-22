@@ -12,10 +12,13 @@ import pytest
 import torch
 from scipy.spatial.transform import Rotation
 
+from lerobot.inference import ExecutionMode
+from lerobot.policies import RTCConfig
 from lerobot.remote_inference import SessionWorker
 from lerobot.remote_inference.codec import decode_message, encode_message
 from lerobot.remote_inference.protocol import MessageType
 from lerobot_policy_humanego.config import load_config
+from lerobot_policy_humanego import modeling_humanego
 from lerobot_policy_humanego.configuration_humanego import HumanEgoConfig
 from lerobot_policy_humanego.data_types import Observation, PreparedObservation, RobotState
 from lerobot_policy_humanego.diagnostics import trace_path
@@ -90,6 +93,19 @@ def test_startup_policy_probe_returns_mode_shape(mode, size):
     assert chunk.shape == (1, 50, size)
     assert chunk.dtype == torch.float32 and not chunk.any()
     adapter.policy.infer.assert_called_once()
+
+
+def test_guided_startup_probe_accepts_its_previous_canonical_chunk():
+    adapter, _, _ = adapter_input()
+    adapter.rtc = {"enabled": True, "mode": "guided"}
+    adapter.policy.use_region_attn = False
+    adapter.policy.encode_ee_prefix_in_ref.return_value = np.zeros((50, 9), np.float32)
+    batch = {"observation.humanego.startup_probe": True}
+    previous = adapter.predict_action_chunk(batch)
+    adapter.predict_action_chunk(batch, inference_delay=1, prev_chunk_left_over=previous)
+    prefix_poses = adapter.policy.encode_ee_prefix_in_ref.call_args.args[0]
+    np.testing.assert_array_equal(prefix_poses, np.tile(np.eye(4), (50, 1, 1)))
+    assert adapter.policy.infer.call_args.kwargs["rtc_context"]["inference_delay"] == 1
 
 
 def test_pose_and_pixel_mirroring():
@@ -395,3 +411,72 @@ def test_single_left_decodes_and_smooths_with_mirrored_alignment():
         adapter.policy.decode_ee_in_cam.call_args.args[3], mirror_pose(adapter.T_align)
     )
     np.testing.assert_allclose(actions[:2, 0], [-0.3, -0.35], atol=1e-7)
+
+
+@pytest.mark.parametrize("mode", ["bimanual", "single_left"])
+def test_guided_rtc_reencodes_left_prefix_and_isolates_arms(mode, monkeypatch, caplog):
+    adapter, single, _ = adapter_input()
+    adapter.arm_mode = mode
+    adapter.config = HumanEgoConfig(
+        device="cpu", push_to_hub=False, arm_mode=mode, rtc_config=RTCConfig(enabled=True),
+    )
+    adapter.rtc = load_config(PARAMS).deployment["rtc"]
+    assert adapter.chunk_inference_spec().modes == (ExecutionMode.CHUNK, ExecutionMode.RTC_GUIDED)
+    adapter.T_align = pose(0.03, 0.02, 0.01)
+    adapter.T_align[:3, :3] = Rotation.from_euler("y", 0.25).as_matrix()
+    single.scene.reference_anchor.T_in_cam[:] = pose(0.1, 0.2, 0.7)
+    sides = ("right", "left") if mode == "bimanual" else ("left",)
+    prepared = PreparedObservation(
+        single.frame,
+        scenes={side: deepcopy(single.scene) for side in sides},
+        clean_bgrs=dict.fromkeys(sides, single.clean_bgr),
+        Ks=dict.fromkeys(sides, single.K),
+        active_sides=sides,
+    )
+    encoder = ICTPolicy.__new__(ICTPolicy)
+    encoder.frame_mode = "anchor_frame"
+    encoder.pos_mean = np.array([0.1, 0.2, 0.3], np.float32)
+    encoder.pos_std = np.array([0.2, 0.3, 0.4], np.float32)
+    adapter.policy.encode_ee_prefix_in_ref.side_effect = encoder.encode_ee_prefix_in_ref
+    prediction = adapter.policy.infer.return_value
+
+    def infer(*args, rtc_context=None):
+        if rtc_context is not None:
+            rtc_context["metrics"] = {
+                "mean_guidance_norm": 1.0, "max_guidance_norm": 2.0,
+                "inference_delay": 4, "effective_horizon": 15, "final_masked_l2": 0.1,
+            }
+        return prediction
+
+    adapter.policy.infer.side_effect = infer
+    real_left = np.repeat(pose(-0.25, 0.1, 0.8)[None], 15, axis=0)
+    real_left[:, :3, :3] = Rotation.from_euler("xyz", [0.3, -0.2, 0.1]).as_matrix()
+    left_actions = np.concatenate([
+        real_left[:, :3, 3], 2 * real_left[:, :3, :2].reshape(-1, 6), np.zeros((15, 1)),
+    ], axis=1).astype(np.float32)
+    continuation = (
+        np.concatenate([np.zeros_like(left_actions), left_actions], axis=1)
+        if mode == "bimanual" else left_actions
+    )
+    monkeypatch.setattr(modeling_humanego, "rtc_request_metadata", lambda: {
+        "rtc_prefix_len_by_side": {"right": 0, "left": 15},
+        "rtc_delay_by_side": {"right": 0, "left": 4},
+        "rtc_prev_assisted_by_side": {"left": True},
+    })
+    caplog.set_level("INFO", logger=modeling_humanego.logger.name)
+    adapter.predict_action_chunk(
+        prepared, inference_delay=7, prev_chunk_left_over=torch.from_numpy(continuation),
+    )
+    calls = adapter.policy.infer.call_args_list
+    assert len(calls) == len(sides)
+    if mode == "bimanual":
+        assert "rtc_context" not in calls[0].kwargs
+    context = calls[-1].kwargs["rtc_context"]
+    assert context["inference_delay"] == 4 and context["execution_horizon"] == 15
+    assert context["prefix_attention_schedule"] == "exp"
+    expected_poses = mirror_pose(real_left)
+    ref = prepared.scenes["left"].reference_anchor
+    expected = encoder.encode_ee_prefix_in_ref(expected_poses, ref, mirror_pose(adapter.T_align))
+    np.testing.assert_allclose(context["prefix_9d"], expected, atol=1e-6)
+    assert adapter.policy.encode_ee_prefix_in_ref.call_count == 1
+    assert "rtc_guided_applied" in caplog.text and "'prev_assisted': True" in caplog.text

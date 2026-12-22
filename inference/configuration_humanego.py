@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.policies import RTCConfig
 
 from .config import ARM_SIDES
 
@@ -14,6 +15,7 @@ class HumanEgoConfig(PreTrainedConfig):
     chunk_size: int = 50
     n_action_steps: int = 50
     arm_mode: str = "single_right"
+    rtc_config: RTCConfig | None = None
 
     def __post_init__(self):
         super().__post_init__()

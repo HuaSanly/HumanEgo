@@ -16,8 +16,10 @@ import torch
 from lerobot.inference import ExecutionMode, ObservationSnapshot
 from lerobot_policy_humanego import processor_humanego
 from lerobot_policy_humanego.config import load_config
+from lerobot_policy_humanego.modeling_humanego import _canonical_prefix_poses
 from lerobot_policy_humanego.perception import Inpainter
 from lerobot_policy_humanego.server import load_runner, server_config
+from scipy.spatial.transform import Rotation
 
 
 def summary(values):
@@ -38,6 +40,17 @@ def mask_iou(masks, reference):
     }
 
 
+def seam_metrics(actions, continuation, delay):
+    target = _canonical_prefix_poses(continuation[delay].reshape(-1, 10))
+    actual = _canonical_prefix_poses(actions[delay].reshape(-1, 10))
+    relative = target[:, :3, :3].transpose(0, 2, 1) @ actual[:, :3, :3]
+    return {
+        "seam_pos_err_mm": float(np.linalg.norm(actual[:, :3, 3] - target[:, :3, 3], axis=1).max() * 1000),
+        "seam_rot_err_deg": float(np.degrees(Rotation.from_matrix(relative).magnitude()).max()),
+        "grasp_diff_max": float(np.abs(actions[:len(continuation), 9::10] - continuation[:, 9::10]).max()),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config_path", type=Path, required=True)
@@ -48,6 +61,9 @@ def main():
         "--object-update-mode", choices=["continuous", "events"], default="continuous"
     )
     parser.add_argument("--requests", type=int, default=10)
+    parser.add_argument("--compare-rtc", action="store_true")
+    parser.add_argument("--rtc-delay", type=int, default=4)
+    parser.add_argument("--rtc-horizon", type=int, default=15)
     parser.add_argument(
         "--settings", type=Path, help="JSON list of perception and ODE overrides"
     )
@@ -61,6 +77,12 @@ def main():
     )
     args = parser.parse_args()
     config = load_config(args.config_path, task=args.task)
+    if args.compare_rtc:
+        if not 1 <= args.rtc_horizon < 50 or not 0 <= args.rtc_delay <= args.rtc_horizon or 2 * args.rtc_delay >= 50:
+            parser.error("RTC comparison requires horizon in [1, 50), delay <= horizon, and 2 * delay < 50")
+        config.deployment["rtc"].update(
+            enabled=True, mode="guided", execution_horizon=args.rtc_horizon,
+        )
     start = time.perf_counter()
     runner, _ = load_runner(config, server_config(config))
     torch.cuda.synchronize()
@@ -307,6 +329,40 @@ def main():
                     "settings": settings,
                     "precision": precision,
                 }
+                if args.compare_rtc:
+                    delay = args.rtc_delay
+                    previous = result
+                    continuation = previous.canonical_actions[delay:]
+                    rtc_report = {
+                        "inference_delay": delay,
+                        "execution_horizon": args.rtc_horizon,
+                        "prefix_len": len(continuation),
+                        "chunk": {
+                            "ode_ms": stages["policy_ode"] * 1000,
+                            "total_ms": elapsed * 1000,
+                            **seam_metrics(actions, continuation.cpu().numpy(), delay),
+                        },
+                    }
+                    stages.clear()
+                    torch.cuda.synchronize()
+                    rtc_start = time.perf_counter()
+                    guided = runner.predict(
+                        ObservationSnapshot(features, time.monotonic(), "pick_cube"),
+                        mode=ExecutionMode.RTC_GUIDED, inference_delay=delay,
+                        model_continuation=(
+                            previous.model_actions[delay:]
+                            if previous.model_actions is not None
+                            else continuation
+                        ),
+                        canonical_continuation=continuation,
+                    )
+                    torch.cuda.synchronize()
+                    rtc_report["rtc_guided"] = {
+                        "ode_ms": stages["policy_ode"] * 1000,
+                        "total_ms": (time.perf_counter() - rtc_start) * 1000,
+                        **seam_metrics(guided.canonical_actions.cpu().numpy(), continuation.cpu().numpy(), delay),
+                    }
+                    report["variants"][variant]["rtc_comparison"] = rtc_report
                 stem = variant.replace("/", "_")
                 np.savez(args.output / f"{stem}.npz", actions=actions, **masks)
                 cv2.imwrite(str(args.output / f"{stem}_clean.png"), clean)

@@ -202,9 +202,9 @@ def _rtc_settings(settings: Any) -> dict[str, Any]:
     defaults = {
         "enabled": False,
         "mode": "guided",
-        "prefix_attention_schedule": "linear",
-        "max_guidance_weight": 10.0,
-        "execution_horizon": 10,
+        "prefix_attention_schedule": "exp",
+        "max_guidance_weight": 5.0,
+        "execution_horizon": 15,
     }
     unknown = settings.keys() - defaults.keys()
     if unknown:
@@ -617,11 +617,9 @@ def validate_runtime_config(config: InferenceConfig) -> None:
         or config.deployment.get("action_fps") != 30
     ):
         raise ValueError("HumanEgo deployment requires chunk mode at 30 Hz")
-    if config.deployment.get("rtc", {}).get("enabled", False):
-        raise ValueError(
-            "deployment.rtc.enabled=true is reserved for Phase 2 guided RTC "
-            "and is not yet implemented for HumanEgo"
-        )
+    rtc = config.deployment.get("rtc", {})
+    if rtc.get("enabled", False) and rtc.get("mode") == "trained":
+        raise ValueError("deployment.rtc.mode='trained' is not yet implemented for HumanEgo")
 
     for file in policy_files(config).values():
         if not file.is_file():

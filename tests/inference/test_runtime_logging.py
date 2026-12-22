@@ -18,6 +18,7 @@ from lerobot_policy_humanego.runtime_logging import (
     record_done_probability,
     record_grasp_assisted,
     request_tag,
+    rtc_request_metadata,
 )
 
 
@@ -108,9 +109,15 @@ def test_context_follows_request_and_is_cleared_on_failure(caplog, failed):
     response = message(
         MessageType.ACTION, {"canonical_actions": np.zeros((3, 10), np.float32)}
     )
+    rtc_meta = {
+        "rtc_prefix_len_by_side": {"right": 0, "left": 15},
+        "rtc_delay_by_side": {"right": 0, "left": 4},
+        "rtc_prev_assisted_by_side": {"left": True},
+    }
 
     def execute(self, request):
         assert "request=request-7 session=session generation=2" == request_tag()
+        assert rtc_request_metadata() == (rtc_meta if request.body else None)
         if failed:
             raise ValueError("test failure")
         return response
@@ -121,10 +128,12 @@ def test_context_follows_request_and_is_cleared_on_failure(caplog, failed):
     ):
         if failed:
             with pytest.raises(ValueError, match="test failure"):
-                worker._execute(message())
+                worker._execute(message(body=rtc_meta))
         else:
+            assert worker._execute(message(body=rtc_meta)) is response
             assert worker._execute(message()) is response
     assert request_tag() == "request=local"
+    assert rtc_request_metadata() is None
     assert ("inference_failed" if failed else "action_ready") in caplog.text
     assert "action_published" not in caplog.text
 

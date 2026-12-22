@@ -182,6 +182,16 @@ class ICTPolicy:
             return np.linalg.inv(anchor.T_in_cam)
         return np.eye(4, dtype=np.float32)  # camera_frame: reference IS the camera
 
+    def encode_ee_prefix_in_ref(
+        self, poses_ee_in_cam: np.ndarray, anchor: Optional[ObjectState], T_align: np.ndarray,
+    ) -> np.ndarray:
+        """Re-encode canonical virtual-right EE targets in the current model frame."""
+        T_cam_in_ref = self._T_cam_in_ref(anchor)
+        prefix = np.empty((len(poses_ee_in_cam), 9), dtype=np.float32)
+        for i, T_ee_cam in enumerate(poses_ee_in_cam):
+            prefix[i] = self._encode(T_cam_in_ref @ (T_ee_cam @ T_align))
+        return prefix
+
     # ================================================================
     # Visual input
     # ================================================================
@@ -367,11 +377,32 @@ class ICTPolicy:
             traj: {side: (pos(K,3), o6d(K,6), grasp(K,))} in the REFERENCE frame.
             done_prob: scalar in [0,1] — policy's "task finished" estimate.
         """
+        use_len = 0
         if rtc_context is not None:
-            raise NotImplementedError(
-                "Phase 2 guided RTC inference is reserved and not yet implemented in ICTPolicy.infer"
-            )
-        if self.ode_cache:
+            rtc_context.pop("metrics", None)
+            prefix_9d = np.asarray(rtc_context["prefix_9d"], dtype=np.float32)
+            if prefix_9d.ndim != 2 or prefix_9d.shape[1] != 9 or not np.isfinite(prefix_9d).all():
+                raise ValueError("RTC prefix_9d must be finite with shape (L, 9)")
+            use_len = min(len(prefix_9d), self.pred_horizon)
+        if use_len > 0 and rtc_context["execution_horizon"] > 0:
+            with torch.inference_mode(False):
+                prefix_target = torch.zeros(
+                    (1, self.pred_horizon, self.action_dim), device=self.device, dtype=torch.float32,
+                )
+                prefix_target[0, :use_len, :9] = torch.from_numpy(prefix_9d[:use_len])
+                channel_mask = torch.zeros((1, 1, self.action_dim), device=self.device, dtype=torch.float32)
+                channel_mask[..., :9] = 1.0
+                x_t, done_logit, metrics = self.model.solve_ode_rtc_guided(
+                    x_rgb=x_rgb, x_ict=x_ict, ict_mask=ict_mask, anchor_uv=anchor_uv,
+                    noise=self.noise, num_inference_steps=self.num_inference_steps,
+                    prefix_target=prefix_target, channel_mask=channel_mask,
+                    inference_delay=rtc_context["inference_delay"],
+                    execution_horizon=min(use_len, rtc_context["execution_horizon"]),
+                    prefix_attention_schedule=rtc_context["prefix_attention_schedule"],
+                    max_guidance_weight=rtc_context["max_guidance_weight"],
+                )
+            rtc_context["metrics"] = metrics
+        elif self.ode_cache:
             inputs = dict(x_rgb=x_rgb, x_ict=x_ict, ict_mask=ict_mask,
                           anchor_uv=anchor_uv, noise=self.noise)
             if self.cuda_graph and torch.device(self.device).type == "cuda":

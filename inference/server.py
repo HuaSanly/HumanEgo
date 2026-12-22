@@ -92,22 +92,27 @@ def server_config(config: InferenceConfig) -> ServerConfig:
             )
         )
     rtc_settings = settings.get("rtc", {})
+    if rtc_settings.get("enabled", False) and rtc_settings.get("mode") == "trained":
+        raise ValueError("deployment.rtc.mode='trained' is not yet implemented for HumanEgo")
     rtc_cfg = RTCConfig(
         enabled=bool(rtc_settings.get("enabled", False)),
         mode=str(rtc_settings.get("mode", "guided")),
         prefix_attention_schedule=RTCAttentionSchedule[
-            str(rtc_settings.get("prefix_attention_schedule", "linear")).upper()
+            str(rtc_settings.get("prefix_attention_schedule", "exp")).upper()
         ],
-        max_guidance_weight=float(rtc_settings.get("max_guidance_weight", 10.0)),
-        execution_horizon=int(rtc_settings.get("execution_horizon", 10)),
+        max_guidance_weight=float(rtc_settings.get("max_guidance_weight", 5.0)),
+        execution_horizon=int(rtc_settings.get("execution_horizon", 15)),
     )
+    supported_modes = [settings["mode"]]
+    if rtc_cfg.enabled and rtc_cfg.mode == "guided":
+        supported_modes = list(dict.fromkeys([*supported_modes, ExecutionMode.RTC_GUIDED.value]))
     return ServerConfig(
         deployment=settings["name"],
         model=ModelConfig(
             repo_or_path=config.policy["ckpt"], device=config.policy["device"]
         ),
         execution=ExecutionConfig(
-            supported_modes=[settings["mode"]],
+            supported_modes=supported_modes,
             action_fps=settings["action_fps"],
             rtc=rtc_cfg,
             action_deadline_s=settings.get("action_deadline_s", 30.0),
@@ -185,6 +190,7 @@ def load_runner(
         device=cfg.model.device,
         push_to_hub=False,
         arm_mode=config.deployment.get("arm_mode", "single_right"),
+        rtc_config=cfg.execution.rtc if cfg.execution.rtc.enabled else None,
     )
     if native.device != cfg.model.device:
         raise ValueError(f"Configured policy device is unavailable: {cfg.model.device}")
@@ -232,7 +238,7 @@ def load_runner(
         action_interval=1 / cfg.execution.action_fps,
         features=tuple(cfg.features),
         action_feature=cfg.action_feature,
-        modes=(ExecutionMode.CHUNK,),
+        modes=tuple(ExecutionMode(m) for m in cfg.execution.supported_modes),
         robot_type=cfg.robot_type,
         language_enabled=cfg.language.enabled,
         max_text_input=cfg.language.max_input_chars,
@@ -249,8 +255,17 @@ def load_runner(
     )
     try:
         logger.info("权重加载完成，正在初始化感知模型并预热")
-        for _ in range(cfg.execution.warmup_calls):
-            runner.predict(warmup, mode=ExecutionMode.CHUNK)
+        for mode in runner.capabilities.modes:
+            if mode == ExecutionMode.RTC_GUIDED and cfg.execution.warmup_calls:
+                previous = runner.predict(warmup, mode=mode)
+                runner.predict(
+                    warmup, mode=mode, inference_delay=1,
+                    model_continuation=previous.model_actions,
+                    canonical_continuation=previous.canonical_actions,
+                )
+            else:
+                for _ in range(cfg.execution.warmup_calls):
+                    runner.predict(warmup, mode=mode)
     finally:
         runner.reset(full=True)
     return runner, identity

@@ -9,6 +9,7 @@ import torch
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.inference import ChunkPolicySpec, ExecutionMode
 from scipy.spatial.transform import Rotation, Slerp
+from utils.utils_math import o6d_to_rotmat
 
 from .config import ARM_SIDES, InferenceConfig, grasp_assist_for_side
 from .configuration_humanego import HumanEgoConfig
@@ -16,7 +17,9 @@ from .data_types import PreparedObservation
 from .diagnostics import current_trace
 from .perception import mirror_pose
 from .policy import ICTPolicy
-from .runtime_logging import record_done_probability, record_grasp_assisted, request_tag
+from .runtime_logging import (
+    record_done_probability, record_grasp_assisted, request_tag, rtc_request_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,21 +42,22 @@ def _object_grasp_center_cam(obj, estimate_volume_center):
     return origin, False
 
 
-def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
+def _assist_grasp_poses(poses, grasp, scene, T_align, settings, *, rtc_delay: int = 0):
     """Guide the first predicted closure toward an object in the camera frame."""
     if not (
         settings.get("enabled", False) is True
         and scene.gripper <= 0.5
         and scene.latched_object is None
-        and scene.objects
+        and scene.objects and len(poses)
     ):
         return poses, grasp, None
+    start_idx = min(max(0, int(rtc_delay)), len(poses) - 1)
     close_steps = np.flatnonzero(
-        np.asarray(grasp).reshape(-1) >= settings["grasp_threshold"]
+        np.asarray(grasp).reshape(-1)[start_idx:] >= settings["grasp_threshold"]
     )
-    if not close_steps.size or close_steps[0] >= len(poses):
+    if not close_steps.size or close_steps[0] + start_idx >= len(poses):
         return poses, grasp, None
-    close_idx = int(close_steps[0])
+    close_idx = int(close_steps[0]) + start_idx
     close_pose = poses[close_idx]
     close_pos = np.asarray(close_pose[:3, 3], dtype=np.float64)
 
@@ -104,11 +108,11 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
     required_ramp_steps = 0
     if (
         min_approach_steps > 0
-        and len(poses) > 1
+        and len(poses) - start_idx > 1
         and corr_applied_norm > max_approach_step_m
     ):
         steps_for_corr = int(math.ceil(corr_applied_norm / max_approach_step_m))
-        required_ramp_steps = min(len(poses) - 1, max(min_approach_steps, steps_for_corr))
+        required_ramp_steps = min(len(poses) - 1 - start_idx, max(min_approach_steps, steps_for_corr))
 
     assisted = poses.copy()
     assisted_grasp = grasp
@@ -116,21 +120,21 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
     ramp_delayed = False
     hold_end_idx = close_idx
 
-    if close_idx < required_ramp_steps:
+    if close_idx - start_idx < required_ramp_steps:
         ramp_delayed = True
-        effective_close_idx = required_ramp_steps
+        effective_close_idx = start_idx + required_ramp_steps
         target_close_pos = close_pos + correction
-        start_pos = np.asarray(poses[0, :3, 3], dtype=np.float64)
-        progress = np.arange(effective_close_idx + 1, dtype=np.float64) / effective_close_idx
+        start_pos = np.asarray(poses[start_idx, :3, 3], dtype=np.float64)
+        progress = np.arange(required_ramp_steps + 1, dtype=np.float64) / required_ramp_steps
         weights = _smoothstep(progress)
-        assisted[: effective_close_idx + 1, :3, 3] = (
+        assisted[start_idx: effective_close_idx + 1, :3, 3] = (
             (1.0 - weights[:, None]) * start_pos[None, :]
             + weights[:, None] * target_close_pos[None, :]
         )
         rot_keyframes = Rotation.from_matrix(
-            np.stack((poses[0, :3, :3], close_pose[:3, :3]), axis=0)
+            np.stack((poses[start_idx, :3, :3], close_pose[:3, :3]), axis=0)
         )
-        assisted[: effective_close_idx + 1, :3, :3] = Slerp(
+        assisted[start_idx: effective_close_idx + 1, :3, :3] = Slerp(
             [0.0, 1.0], rot_keyframes
         )(np.clip(weights, 0.0, 1.0)).as_matrix()
         approach_arc_length_m = float(np.linalg.norm(target_close_pos - start_pos))
@@ -152,30 +156,33 @@ def _assist_grasp_poses(poses, grasp, scene, T_align, settings):
         grasp_1d = grasp_arr.reshape(-1)
         close_val = float(grasp_1d[close_idx])
         open_cap = float(min(0.35, max(0.0, settings["grasp_threshold"] - 0.15)))
-        new_grasp = np.empty_like(grasp_1d)
-        new_grasp[:effective_close_idx] = np.minimum(grasp_1d[:effective_close_idx], open_cap)
+        new_grasp = grasp_1d.copy()
+        new_grasp[start_idx:effective_close_idx] = np.minimum(
+            grasp_1d[start_idx:effective_close_idx], open_cap
+        )
         new_grasp[effective_close_idx:hold_end_idx] = close_val
         if hold_end_idx < len(poses):
             new_grasp[hold_end_idx:] = grasp_1d[src_indices]
         assisted_grasp = new_grasp.reshape(grasp_arr.shape)
-    elif close_idx == 0:
-        assisted[:, :3, 3] += correction
+    elif close_idx == start_idx:
+        assisted[start_idx:, :3, 3] += correction
         approach_arc_length_m = 0.0
     else:
         seg_lengths = np.linalg.norm(
-            np.diff(poses[: close_idx + 1, :3, 3], axis=0), axis=1
+            np.diff(poses[start_idx: close_idx + 1, :3, 3], axis=0), axis=1
         )
         cum_lengths = np.concatenate(([0.0], np.cumsum(seg_lengths)))
         approach_arc_length_m = float(cum_lengths[-1])
         if approach_arc_length_m > 1e-4:
             progress = cum_lengths / approach_arc_length_m
         else:
-            progress = np.arange(close_idx + 1, dtype=np.float64) / close_idx
+            progress = np.arange(close_idx - start_idx + 1, dtype=np.float64) / (close_idx - start_idx)
         weights = _smoothstep(progress)
-        assisted[: close_idx + 1, :3, 3] += weights[:, None] * correction
+        assisted[start_idx: close_idx + 1, :3, 3] += weights[:, None] * correction
         assisted[close_idx + 1 :, :3, 3] += correction
 
     return assisted, assisted_grasp, {
+        **({"rtc_delay": start_idx} if start_idx > 0 else {}),
         "target_object_key": target_key,
         "close_idx": close_idx,
         "effective_close_idx": effective_close_idx,
@@ -215,6 +222,22 @@ def _pack_actions(poses, grasp):
         [poses[:, :3, 3], poses[:, :3, :2].reshape(50, 6), grasp.reshape(50, 1)],
         axis=-1,
     ).astype(np.float32, copy=False)
+
+
+def _canonical_prefix_poses(actions):
+    """Decode one arm's row-major canonical actions into proper SE(3) poses."""
+    if not np.isfinite(actions).all():
+        raise ValueError("RTC continuation must be finite")
+    poses = np.repeat(np.eye(4, dtype=np.float32)[None], len(actions), axis=0)
+    poses[:, :3, 3] = actions[:, :3]
+    for pose, action in zip(poses, actions, strict=True):
+        rotation = o6d_to_rotmat(action[3:9])
+        if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-4) or not np.isclose(
+            np.linalg.det(rotation), 1.0, atol=1e-4
+        ):
+            raise ValueError("RTC continuation contains a degenerate 6D rotation")
+        pose[:3, :3] = rotation
+    return poses
 
 
 class HumanEgoPolicy(PreTrainedPolicy):
@@ -287,24 +310,67 @@ class HumanEgoPolicy(PreTrainedPolicy):
         return result
 
     def chunk_inference_spec(self):
+        modes = (ExecutionMode.CHUNK,)
+        if self._rtc_enabled():
+            modes += (ExecutionMode.RTC_GUIDED,)
         return ChunkPolicySpec(
             prediction_steps=50,
             execution_steps=self.config.n_action_steps,
-            modes=(ExecutionMode.CHUNK,),
+            modes=modes,
             current_observation_only=True,
             retains_session_state=True,
         )
 
-    @torch.inference_mode()
-    def predict_action_chunk(self, batch, **kwargs):
+    def _rtc_enabled(self):
+        native = getattr(getattr(self, "config", None), "rtc_config", None)
+        return bool(getattr(native, "enabled", False) or getattr(self, "rtc", {}).get("enabled", False))
+
+    def _side_rtc_context(self, side, continuation, inference_delay, reference, alignment):
+        if continuation is None:
+            return None, None
+        meta = rtc_request_metadata() or {}
+        prefix_len = meta.get("rtc_prefix_len_by_side", {}).get(side, len(continuation))
+        if type(prefix_len) is not int or not 0 <= prefix_len <= len(continuation):
+            raise ValueError(f"Invalid RTC prefix length for {side}: {prefix_len!r}")
+        settings = getattr(self, "rtc", {})
+        horizon = settings.get("execution_horizon", 15)
+        if prefix_len == 0 or horizon <= 0:
+            return None, None
+        offset = 10 if self.arm_mode == "bimanual" and side == "left" else 0
+        prefix_poses = _canonical_prefix_poses(continuation[:prefix_len, offset:offset + 10])
+        if side == "left":
+            prefix_poses = mirror_pose(prefix_poses)
+        context = {
+            "prefix_9d": self.policy.encode_ee_prefix_in_ref(prefix_poses, reference, alignment),
+            "inference_delay": int(meta.get("rtc_delay_by_side", {}).get(side, inference_delay)),
+            "execution_horizon": horizon,
+            "prefix_attention_schedule": settings.get("prefix_attention_schedule", "exp"),
+            "max_guidance_weight": settings.get("max_guidance_weight", 5.0),
+        }
+        return context, prefix_poses
+
+    @torch.no_grad()
+    def predict_action_chunk(
+        self, batch, *, inference_delay: int = 0,
+        prev_chunk_left_over: torch.Tensor | None = None, **kwargs,
+    ):
         rtc_context = kwargs.get("rtc_context")
         rtc_cfg = getattr(self, "rtc", None) or {}
-        if rtc_context is not None or rtc_cfg.get("enabled", False):
-            raise NotImplementedError(
-                "Phase 2 guided RTC inference is reserved and not yet implemented in HumanEgoPolicy"
-            )
+        native = getattr(getattr(self, "config", None), "rtc_config", None)
+        if (self._rtc_enabled() or rtc_context is not None or prev_chunk_left_over is not None) and (
+            rtc_cfg.get("mode") == "trained" or getattr(native, "mode", None) == "trained"
+            or (rtc_context or {}).get("mode") == "trained"
+        ):
+            raise NotImplementedError("Trained RTC is not yet implemented in HumanEgoPolicy")
         start = time.perf_counter()
         sides = ARM_SIDES[self.arm_mode]
+        continuation = None
+        if prev_chunk_left_over is not None:
+            continuation = prev_chunk_left_over.detach().cpu().numpy()
+            if continuation.ndim == 3 and continuation.shape[0] == 1:
+                continuation = continuation[0]
+            if continuation.ndim != 2 or continuation.shape[1] != 10 * len(sides):
+                raise ValueError(f"RTC continuation must have shape (L, {10 * len(sides)})")
         if isinstance(batch, PreparedObservation):
             prepared = batch
         elif batch.get("observation.humanego.startup_probe") is True:
@@ -317,14 +383,25 @@ class HumanEgoPolicy(PreTrainedPolicy):
                 if self.policy.use_region_attn
                 else None
             )
-            prediction, done = self.policy.infer(x_rgb, ict, mask, uv)
+            side = sides[0]
+            alignment = mirror_pose(self.T_align) if side == "left" else self.T_align
+            probe_rtc = rtc_context
+            if probe_rtc is None:
+                probe_rtc, _ = self._side_rtc_context(side, continuation, inference_delay, None, alignment)
+            prediction, done = self.policy.infer(
+                x_rgb, ict, mask, uv, **({"rtc_context": probe_rtc} if probe_rtc is not None else {})
+            )
             if not 0.0 <= done <= 1.0 or not all(
                 np.isfinite(value).all() for value in prediction["right"]
             ):
                 raise ValueError("ICTPolicy produced non-finite or invalid startup predictions")
-            return torch.zeros(
+            actions = torch.zeros(
                 (1, 50, 10 * len(sides)), device=self.policy.device, dtype=torch.float32
             )
+            if self._rtc_enabled():
+                # A subsequent guided startup probe needs valid canonical rotations.
+                actions[..., 3::10] = actions[..., 6::10] = 1.0
+            return actions
         else:
             prepared = batch["observation.humanego.prepared"]
         logger.info(
@@ -336,7 +413,10 @@ class HumanEgoPolicy(PreTrainedPolicy):
         assisted_by_side = {}
         for side in sides:
             if side in prepared.active_sides:
-                actions, done, assisted = self._predict_side(prepared, side)
+                actions, done, assisted = self._predict_side(
+                    prepared, side, continuation=continuation, inference_delay=inference_delay,
+                    rtc_context=rtc_context,
+                )
             else:
                 actions, done, assisted = np.zeros((50, 10), np.float32), 0.0, False
             chunks.append(actions)
@@ -365,7 +445,7 @@ class HumanEgoPolicy(PreTrainedPolicy):
         )
         return torch.as_tensor(actions, device=self.policy.device).unsqueeze(0)
 
-    def _predict_side(self, prepared, side):
+    def _predict_side(self, prepared, side, *, continuation=None, inference_delay=0, rtc_context=None):
         scene = prepared.scenes[side]
         image = prepared.clean_bgrs[side]
         # S @ (EE @ alignment) @ S = (S @ EE @ S) @ (S @ alignment @ S).
@@ -373,6 +453,11 @@ class HumanEgoPolicy(PreTrainedPolicy):
         reference = (
             scene.reference_anchor if self.policy.frame_mode == "anchor_frame" else None
         )
+        prefix_poses = None
+        if rtc_context is None:
+            rtc_context, prefix_poses = self._side_rtc_context(
+                side, continuation, inference_delay, reference, alignment
+            )
         x_rgb = self.policy.prepare_image(image)
         ict, mask = self.policy.build_ict(
             {"right": scene.hand_in_cam},
@@ -403,7 +488,12 @@ class HumanEgoPolicy(PreTrainedPolicy):
                 anchor_uv=np.array([]) if uv is None else uv,
                 fixed_noise=self.policy.noise,
             )
-        prediction, done = self.policy.infer(x_rgb, ict, mask, uv)
+        ode_started = time.perf_counter()
+        prediction, done = self.policy.infer(
+            x_rgb, ict, mask, uv, **({"rtc_context": rtc_context} if rtc_context is not None else {})
+        )
+        ode_s = time.perf_counter() - ode_started
+        rtc_metrics = rtc_context.get("metrics") if rtc_context is not None else None
         pos, rot, grasp = prediction["right"]
         grasp = np.asarray(grasp)
         if trace:
@@ -445,8 +535,10 @@ class HumanEgoPolicy(PreTrainedPolicy):
             )
             if trace:
                 trace.array(f"{output_dir}/smoothed_ee_actions.npy", _pack_actions(poses, grasp))
+        rtc_delay = rtc_metrics["inference_delay"] if rtc_metrics is not None else 0
         poses, grasp, assist = _assist_grasp_poses(
-            poses, grasp, scene, alignment, grasp_assist_for_side(self.grasp_assist, side)
+            poses, grasp, scene, alignment, grasp_assist_for_side(self.grasp_assist, side),
+            rtc_delay=rtc_delay,
         )
         if assist is not None:
             logger.info(
@@ -466,6 +558,32 @@ class HumanEgoPolicy(PreTrainedPolicy):
             if trace:
                 trace.json(f"{output_dir}/grasp_assist.json", assist)
                 trace.array(f"{output_dir}/assisted_ee_actions.npy", _pack_actions(poses, grasp))
+        if rtc_metrics is not None:
+            if prefix_poses is None:
+                prefix_poses = np.stack([
+                    self.policy.decode_ee_in_cam(row[:3], row[3:9], reference, alignment)
+                    for row in rtc_context["prefix_9d"]
+                ])
+            d = min(rtc_delay, len(prefix_poses) - 1, len(poses) - 1)
+            pos_errors = np.linalg.norm(poses[:d + 1, :3, 3] - prefix_poses[:d + 1, :3, 3], axis=1) * 1000
+            rot_error = Rotation.from_matrix(prefix_poses[d, :3, :3].T @ poses[d, :3, :3]).magnitude()
+            diagnostics = {
+                **rtc_metrics,
+                "side": side,
+                "prefix_len": len(prefix_poses),
+                "execution_horizon": rtc_context["execution_horizon"],
+                "schedule": rtc_context["prefix_attention_schedule"],
+                "max_guidance_weight": rtc_context["max_guidance_weight"],
+                "ode_s": ode_s,
+                "seam_step": d,
+                "prefix_err_pos_mm": float(pos_errors[-1]),
+                "prefix_err_pos_mean_mm": float(pos_errors.mean()),
+                "prefix_err_rot_deg": float(np.degrees(rot_error)),
+                "prev_assisted": (rtc_request_metadata() or {}).get("rtc_prev_assisted_by_side", {}).get(side),
+            }
+            logger.info("rtc_guided_applied %s %s", request_tag(), diagnostics)
+            if trace:
+                trace.json(f"{output_dir}/rtc.json", diagnostics)
         if side == "left":
             poses = mirror_pose(poses)
         actions = _pack_actions(poses, grasp)

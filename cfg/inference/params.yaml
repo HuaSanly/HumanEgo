@@ -128,10 +128,10 @@ deployment:
     alpha_rot: 0.5
   rtc:
     enabled: false
-    mode: guided  # guided | trained (Phase 2 A/B switch; reserved)
-    prefix_attention_schedule: linear  # zeros | ones | linear | exp
-    max_guidance_weight: 10.0
-    execution_horizon: 10
+    mode: guided  # guided | trained (trained reserved)
+    prefix_attention_schedule: exp  # zeros | ones | linear | exp
+    max_guidance_weight: 5.0
+    execution_horizon: 15
   grasp_assist:
     enabled: false
     estimate_volume_center: true

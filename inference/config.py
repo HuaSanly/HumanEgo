@@ -59,7 +59,7 @@ def _read_task(path: Path, name: str) -> dict[str, Any]:
     optional = {
         "name", "description", "object_colors", "grasp_assist",
         "noise_seed", "noise_path", "split_key", "shared_context", "split_x_ratio",
-        "pose_method", "pose_estimation",
+        "pose_method", "pose_estimation", "object_update_mode",
     }
     missing = required - task.keys()
     if missing:
@@ -360,7 +360,13 @@ def load_config(
         ckpt_source = task_source
         perception["anchor_key"] = task_cfg["anchor_key"]
         perception["object_prompts"] = dict(task_cfg["object_prompts"])
-        for key in ("split_key", "shared_context", "split_x_ratio", "pose_method"):
+        for key in (
+            "split_key",
+            "shared_context",
+            "split_x_ratio",
+            "pose_method",
+            "object_update_mode",
+        ):
             if key in task_cfg:
                 perception[key] = task_cfg[key]
         if "pose_estimation" in task_cfg:
@@ -475,8 +481,11 @@ def load_config(
     if perception.get("object_update_mode", "continuous") not in (
         "continuous",
         "events",
+        "kinematic",
     ):
-        raise ValueError("perception.object_update_mode must be continuous or events")
+        raise ValueError(
+            "perception.object_update_mode must be continuous, events or kinematic"
+        )
     perception["stereo"] = _stereo_settings(perception.get("stereo"), source)
     _validate_pose_settings(perception, prompts)
     for key in ("dino_precision", "sam_precision"):

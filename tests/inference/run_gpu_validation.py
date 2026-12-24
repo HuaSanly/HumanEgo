@@ -157,7 +157,7 @@ def main():
         pass
     else:
         raise AssertionError("Startup probe remained reachable after reset")
-    if processor.config.perception.get("object_update_mode") == "events":
+    if processor.config.perception.get("object_update_mode") in ("events", "kinematic"):
         initial_calls = 2 if engine.joint_object_detection else 3
         assert dino_calls == [initial_calls] + [1] * (args.requests - 1)
 

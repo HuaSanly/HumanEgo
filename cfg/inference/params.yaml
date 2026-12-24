@@ -19,8 +19,8 @@ perception:
   split_x_ratio: 0.5
   shared_context: true
   split_single_arm: false
-  # Stationary unheld objects; release triggers obj2 relocalization.
-  object_update_mode: events
+  # Initial visual localization + kinematic latching; released objects freeze at release pose (matches DatasetGen).
+  object_update_mode: kinematic
   object_ttl_s: 1.0
   # Pluggable object pose estimator: support_plane_dense, pca1, pca1_fixed, pca2, vlm,
   # or a per-object mapping with an optional default entry.

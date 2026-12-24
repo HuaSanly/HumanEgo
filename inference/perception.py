@@ -863,16 +863,22 @@ class Perception:
         scenes = {self.configured_sides[0]: scene} if single else scene
         updated = dict(scenes)
         now = self.clock()
-        events = (
-            self.config.perception.get("object_update_mode", "continuous") == "events"
-        )
+        mode = self.config.perception.get("object_update_mode", "continuous")
+        events = mode in ("events", "kinematic")
+        relocalize_on_release = mode != "kinematic"
         requested = {}
         for side in self.configured_sides:
             if not observation.arm_active[side]:
                 continue
             # Commit state only after every active side passes localization checks.
             side_scene = deepcopy(scenes[side])
-            self._propagate_hand(side_scene, observation.robots[side], side, now)
+            self._propagate_hand(
+                side_scene,
+                observation.robots[side],
+                side,
+                now,
+                relocalize_on_release=relocalize_on_release,
+            )
             updated[side] = side_scene
             keys = side_scene.relocalization_started if events else self.object_keys
             requested[side] = tuple(key for key in keys if key != side_scene.latched_object)
@@ -894,7 +900,7 @@ class Perception:
             self._update_objects(side, side_scene, visible, now, events)
         return updated[self.configured_sides[0]] if single else updated
 
-    def _propagate_hand(self, scene, robot, side, now):
+    def _propagate_hand(self, scene, robot, side, now, *, relocalize_on_release=True):
         scene.hand_in_cam = self._hand_in_cam(robot, side)
         scene.gripper = robot.gripper
         held = scene.latched_object
@@ -903,7 +909,8 @@ class Perception:
             scene.last_seen[held] = now
             if scene.gripper <= 0.5:
                 scene.latched_object, scene.T_object_in_hand = None, None
-                scene.relocalization_started[held] = now
+                if relocalize_on_release:
+                    scene.relocalization_started[held] = now
 
     def _update_objects(self, side, scene, visible, now, events):
         for key, obj in visible.items():

@@ -1043,3 +1043,45 @@ def test_render_scene_uses_distinct_training_palette_for_multi_object_scenes():
         u, v = map(int, diagnostics[key]["uv_min_px"])
         # Sample the outer ring of the drawn keypoint (radius=5, white core=1).
         np.testing.assert_array_equal(canvas[v, u + 3], expected_bgr)
+
+
+def test_kinematic_mode_freezes_released_object_without_relocalization():
+    p, objects, now = scene_perception()
+    p.config.perception["object_update_mode"] = "kinematic"
+    requested = []
+
+    def observe(obs, object_keys=("obj1", "obj2"), scene=None):
+        requested.append(tuple(object_keys))
+        return {key: obj for key, obj in objects.items() if key in object_keys}
+
+    p.observe = observe
+    p._locate = lambda pts, existing=None: deepcopy(pts)
+    scene = p.initialize_scene(observation())
+    assert requested == [("obj1", "obj2")]
+
+    # Grasp obj2 at x=0 and carry it to x=0.1.
+    now[0] = 11
+    scene = p.update_scene(observation(gripper=1), scene)
+    assert scene.latched_object == "obj2"
+    now[0] = 12
+    scene = p.update_scene(observation(x=0.1, gripper=1), scene)
+    assert requested[-1] == ()
+    assert scene.objects["obj2"].T_in_cam[0, 3] == pytest.approx(0.1)
+
+    # Release at x=0.2: obj2 freezes at release pose with no visual relocalization.
+    del objects["obj2"]
+    now[0] = 13
+    scene = p.update_scene(observation(x=0.2, gripper=0), scene)
+    assert requested[-1] == ()
+    assert scene.latched_object is None
+    assert scene.relocalization_started == {}
+    released_T = scene.objects["obj2"].T_in_cam.copy()
+    assert released_T[0, 3] == pytest.approx(0.2)
+
+    # Even long after object_ttl_s, no expiry occurs and obj2 stays frozen at release pose.
+    now[0] = 50
+    scene = p.update_scene(observation(x=0.5, gripper=0), scene)
+    assert requested[-1] == ()
+    assert scene.latched_object is None
+    assert scene.relocalization_started == {}
+    np.testing.assert_allclose(scene.objects["obj2"].T_in_cam, released_T)

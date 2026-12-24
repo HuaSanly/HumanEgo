@@ -58,7 +58,7 @@ def main():
     parser.add_argument("--observation", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
-        "--object-update-mode", choices=["continuous", "events"], default="continuous"
+        "--object-update-mode", choices=["continuous", "events", "kinematic"], default="continuous"
     )
     parser.add_argument("--requests", type=int, default=10)
     parser.add_argument("--compare-rtc", action="store_true")

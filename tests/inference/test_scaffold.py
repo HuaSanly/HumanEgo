@@ -112,7 +112,12 @@ class ScaffoldTests(unittest.TestCase):
                 config.policy["noise_path"], str(base.task_source.parent / "noise.npy")
             )
             expected_rendering = base.perception["rendering"] | {
-                "object_colors": {"obj1": [255, 255, 0], "obj2": [1, 2, 3]}
+                "object_colors": {
+                    "obj1": [255, 255, 0],
+                    "obj2": [1, 2, 3],
+                    "obj3": [255, 0, 255],
+                    "obj4": [0, 0, 255],
+                }
             }
             self.assertEqual(config.perception["rendering"], expected_rendering)
             self.assertEqual(

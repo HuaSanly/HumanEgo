@@ -6,6 +6,13 @@ import numpy as np
 from .data_types import SceneState
 from .perception import mirror_intrinsics_exact
 
+OBJECT_COLOR_PALETTE = (
+    [255, 255, 0],
+    [0, 255, 0],
+    [255, 0, 255],
+    [0, 0, 255],
+)
+
 TRAINING_RENDERING = dict(
     canvas_hw=[1232, 1624],
     width_open_m=0.18,
@@ -18,7 +25,12 @@ TRAINING_RENDERING = dict(
     white_core_radius=1,
     open_colors=[[0, 255, 255], [0, 160, 255], [0, 60, 255], [0, 0, 255]],
     closed_colors=[[255, 255, 255], [255, 255, 255], [255, 0, 255], [255, 0, 255]],
-    object_colors={"obj1": [255, 255, 0], "obj2": [0, 255, 0]},
+    object_colors={
+        "obj1": list(OBJECT_COLOR_PALETTE[0]),
+        "obj2": list(OBJECT_COLOR_PALETTE[1]),
+        "obj3": list(OBJECT_COLOR_PALETTE[2]),
+        "obj4": list(OBJECT_COLOR_PALETTE[3]),
+    },
 )
 CANVAS_HW = tuple(TRAINING_RENDERING["canvas_hw"])
 
@@ -126,17 +138,28 @@ def render_side_scene(
     )
     if diagnostics is not None:
         diagnostics["hand"] = hand_stats
+    object_colors = opts.get("object_colors", {})
+    non_anchor_index = 1
     for key, obj in scene.objects.items():
-        default_color = TRAINING_RENDERING["object_colors"][
-            "obj1" if key == scene.model_anchor_key else "obj2"
-        ]
+        if key in object_colors:
+            color = object_colors[key]
+        elif key in TRAINING_RENDERING["object_colors"]:
+            color = TRAINING_RENDERING["object_colors"][key]
+        elif key == scene.model_anchor_key:
+            color = OBJECT_COLOR_PALETTE[0]
+        else:
+            color = OBJECT_COLOR_PALETTE[
+                non_anchor_index % len(OBJECT_COLOR_PALETTE)
+            ]
+        if key != scene.model_anchor_key:
+            non_anchor_index += 1
         object_stats = _draw(
             image,
             obj.kpts_local,
             obj.T_in_cam,
             K,
             opts["object_radius"],
-            [opts["object_colors"].get(key, default_color)] * len(obj.kpts_local),
+            [color] * len(obj.kpts_local),
             opts["white_core_radius"],
         )
         if diagnostics is not None:

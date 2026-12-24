@@ -1006,3 +1006,40 @@ def test_inference_support_plane_dense_obb_matches_stereo_lifter_and_supports_cu
         assert p.diagnostics["pose_methods"]["obj1"] == "custom_infer_test"
     finally:
         unregister_pose_method("custom_infer_test")
+
+
+def test_render_scene_uses_distinct_training_palette_for_multi_object_scenes():
+    from lerobot_policy_humanego.data_types import SceneState
+    from lerobot_policy_humanego.rendering import OBJECT_COLOR_PALETTE, TRAINING_RENDERING
+
+    K = np.array([[400.0, 0.0, 320.0], [0.0, 400.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    offsets = {"obj1": -0.24, "obj2": -0.08, "obj3": 0.08, "obj4": 0.24}
+    objects = {
+        key: ObjectState(pose(x=x, y=0.0, z=0.8), np.zeros((1, 3), dtype=np.float32))
+        for key, x in offsets.items()
+    }
+    scene = SceneState(
+        objects=objects,
+        reference_anchor=deepcopy(objects["obj1"]),
+        hand_in_cam=pose(x=0.0, y=-0.35, z=0.8),
+        gripper=0.0,
+        last_seen=dict.fromkeys(objects, 0.0),
+        model_anchor_key="obj1",
+    )
+    # Even if a caller only provides obj1/obj2 in settings, obj3/obj4 must use
+    # the training VisualKpts palette instead of falling back to obj2 green.
+    legacy_settings = deepcopy(TRAINING_RENDERING) | {
+        "object_colors": {"obj1": [255, 255, 0], "obj2": [0, 255, 0]},
+    }
+    diagnostics = {}
+    canvas = render_scene(
+        np.zeros((480, 640, 3), np.uint8),
+        scene,
+        K,
+        settings=legacy_settings,
+        diagnostics=diagnostics,
+    )
+    for key, expected_bgr in zip(("obj1", "obj2", "obj3", "obj4"), OBJECT_COLOR_PALETTE, strict=True):
+        u, v = map(int, diagnostics[key]["uv_min_px"])
+        # Sample the outer ring of the drawn keypoint (radius=5, white core=1).
+        np.testing.assert_array_equal(canvas[v, u + 3], expected_bgr)

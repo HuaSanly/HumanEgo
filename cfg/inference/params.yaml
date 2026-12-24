@@ -109,6 +109,14 @@ perception:
       - 0
       - 255
       - 0
+      obj3:
+      - 255
+      - 0
+      - 255
+      obj4:
+      - 0
+      - 0
+      - 255
 deployment:
   arm_mode: single_right
   log_dir: ../../runs/inference
